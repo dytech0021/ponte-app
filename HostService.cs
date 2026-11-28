@@ -36,7 +36,7 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
     private string? _preparedEncoder, _viewerProblem;
     // Por que a sessão terminou: vale o primeiro motivo, o resto é consequência dele.
     private string? _end;
-    private volatile bool _byeReceived, _stoppedHere;
+    private volatile bool _byeReceived, _stoppedHere, _replaced;
     // O uso de quem acessa: quando chegou a última entrada dele, o tempo sem uso que ele pediu (-1 enquanto não
     // pediu) e quantos arquivos daqui estão indo para lá (enviando, a sessão não está parada).
     private long _lastInput = Stopwatch.GetTimestamp();
@@ -53,6 +53,28 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
     /// <summary>Como a pessoa entrou: senha, aceite na tela ou autorização salva.</summary>
     public string Access { get; init; } = "";
     public string ViewerKeyHash { get; init; } = "";
+    /// <summary>A conta de quem acessa (do bilhete dele); vazia sem conta.</summary>
+    public string Account { get; init; } = "";
+
+    /// <summary>
+    /// Despedida para a sessão que perdeu a vez: a mesma pessoa (o mesmo aparelho, ou a mesma conta em outro aparelho)
+    /// conectou de novo (1.20.1).
+    /// </summary>
+    public const string ReplacedReason = "Esta sessão foi encerrada porque a mesma conta conectou de novo a este computador.";
+
+    /// <summary>
+    /// Encerra esta sessão para dar lugar a uma conexão nova da mesma pessoa. Diferente de <see cref="Stop"/>, não
+    /// bloqueia a reconexão automática daquele aparelho: é ele mesmo que está entrando de novo.
+    /// </summary>
+    public void Replace()
+    {
+        if (_stoppedHere || _replaced) return;
+        _replaced = true;
+        using var brief = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try { channel.SendAsync(Msg.Bye, Encoding.UTF8.GetBytes(ReplacedReason), brief.Token).GetAwaiter().GetResult(); }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException) { }
+        _stop.Cancel();
+    }
     /// <summary>O outro lado grava os arquivos que chegam. O aplicativo do celular não grava, e até a 1.0.0 não avisava isso.</summary>
     public bool PeerReceivesFiles { get; } = hello.Caps is { } caps ? (caps & Caps.Files) != 0 : hello.User != "Android";
     /// <summary>O visualizador pediu o som e este computador o está transmitindo.</summary>
@@ -157,7 +179,8 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
         }
         catch (OperationCanceledException)
         {
-            Note(_stoppedHere ? "encerrada neste computador" : outer.IsCancellationRequested ? "o Ponte deste computador foi fechado" : "");
+            Note(_stoppedHere ? "encerrada neste computador" : _replaced ? "a mesma conta conectou de novo e assumiu"
+                : outer.IsCancellationRequested ? "o Ponte deste computador foi fechado" : "");
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or ObjectDisposedException)
         {
@@ -179,7 +202,7 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
             // Quem se despediu foi este lado (encerrada aqui, ou por falta de uso): o que ainda chega é lido e descartado
             // até o outro fechar. Fechar com mouse e teclas por ler faria o Windows derrubar a conexão, e a despedida, com
             // o motivo, podia não chegar: lá apareceria "a conexão caiu" e uma tentativa de reconectar.
-            if (_stoppedHere || EndedIdle) await DrainAsync(TimeSpan.FromSeconds(1));
+            if (_stoppedHere || _replaced || EndedIdle) await DrainAsync(TimeSpan.FromSeconds(1));
             SetSound(false);
             // A consulta ao campo de texto depende de outros programas e pode demorar com um deles travado: o fim da
             // sessão não espera por ela além de um instante (senão este computador ficava "com sessão em andamento").
@@ -954,8 +977,17 @@ internal sealed class HostService(AppConfig config, bool standalone = false) : I
             if (ok)
             {
                 access += " · conta " + viewerAccount;
-                session = new HostSession(channel, hello, remote, ReceiveDir, config.ShareSound, config) { Access = access, ViewerKeyHash = signed ? keyHash : "" };
-                if (Interlocked.CompareExchange(ref _current, session, null) is not null)
+                session = new HostSession(channel, hello, remote, ReceiveDir, config.ShareSound, config)
+                    { Access = access, ViewerKeyHash = signed ? keyHash : "", Account = viewerAccount ?? "" };
+                // A sessão em andamento é da mesma pessoa (o celular que saiu sem avisar, ou que ficou com o Ponte aberto
+                // por trás): a conexão nova assume, em vez de a pessoa ficar trancada fora até a antiga cair sozinha.
+                if (Interlocked.CompareExchange(ref _current, session, null) is { } previous && SamePerson(previous, session))
+                {
+                    SessionLog.Write($"controlado: {session.PeerName} ({remote}) conectou de novo e assume a sessão de {previous.PeerName} ({previous.Remote})");
+                    previous.Replace();
+                    for (int i = 0; i < 160 && Volatile.Read(ref _current) == previous; i++) await Task.Delay(50, _cts.Token);
+                }
+                if (Volatile.Read(ref _current) != session && Interlocked.CompareExchange(ref _current, session, null) is not null)
                 {
                     session = null;
                     ok = false;
@@ -992,6 +1024,11 @@ internal sealed class HostService(AppConfig config, bool standalone = false) : I
             tcp.Dispose();
         }
     }
+
+    /// <summary>Se as duas sessões são da mesma pessoa: o mesmo aparelho, ou a mesma conta (em outro aparelho).</summary>
+    internal static bool SamePerson(HostSession running, HostSession arriving) =>
+        running.ViewerKeyHash.Length > 0 && running.ViewerKeyHash == arriving.ViewerKeyHash
+        || running.Account.Length > 0 && string.Equals(running.Account, arriving.Account, StringComparison.OrdinalIgnoreCase);
 
     // Cinco senhas erradas seguidas suspendem o acesso por senha por dez minutos.
     private void RegisterAttempt(bool ok)

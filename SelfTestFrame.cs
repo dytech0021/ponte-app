@@ -102,7 +102,14 @@ internal static partial class SelfTest
                 var spot = new Point(size.Width * 3 / 10, size.Height * 4 / 10);
                 using var before = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppRgb);
                 using var after = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppRgb);
-                lock (session.CanvasLock) view.DrawToBitmap(before, new Rectangle(Point.Empty, size));
+                Rectangle sourceBefore;
+                Size image;
+                lock (session.CanvasLock)
+                {
+                    view.DrawToBitmap(before, new Rectangle(Point.Empty, size));
+                    image = session.Canvas!.Size;
+                    sourceBefore = view.Source(image.Width, image.Height);
+                }
                 var screen = view.PointToScreen(spot);
                 IntPtr position = (IntPtr)((screen.Y & 0xFFFF) << 16 | (screen.X & 0xFFFF));
                 // Quatro passos da roda para a frente, com Ctrl (MK_CONTROL) na mensagem.
@@ -112,13 +119,14 @@ internal static partial class SelfTest
                 {
                     view.DrawToBitmap(after, new Rectangle(Point.Empty, size));
                     var (changed, _) = Difference(before, after, new Rectangle(Point.Empty, size));
-                    // A imagem continua mudando lá (o relógio, o ponteiro), então "debaixo do ponteiro" é comparado
-                    // pela média de um quadradinho em volta dele, e não ponto a ponto.
-                    var box = new Rectangle(spot.X - 3, spot.Y - 3, 7, 7);
-                    var (_, under) = Difference(before, after, box);
+                    // Debaixo do ponteiro tem de estar o mesmo ponto da tela de lá (comparar cores não serve: a tela
+                    // de lá muda, e texto ampliado muda muito de um ponto para o vizinho).
+                    var a = RemoteView.ToRemote(spot, size, image.Width, image.Height, sourceBefore);
+                    var b = RemoteView.ToRemote(spot, size, image.Width, image.Height, view.Source(image.Width, image.Height));
+                    double under = Math.Max(Math.Abs(a.X - b.X) * (image.Width - 1) / 65535.0, Math.Abs(a.Y - b.Y) * (image.Height - 1) / 65535.0);
                     double expected = Math.Pow(1.25, 4);
-                    ok = Math.Abs(view.Zoom - expected) < 0.01 && Math.Abs(reported - expected) < 0.01 && changed > 0 && under < 40;
-                    detail = $"zoom {view.Zoom * 100:N0}% (esperado {expected * 100:N0}%), imagem mudou {changed > 0}, diferença debaixo do ponteiro {under:N1}";
+                    ok = Math.Abs(view.Zoom - expected) < 0.01 && Math.Abs(reported - expected) < 0.01 && changed > 0 && under <= 1.5;
+                    detail = $"zoom {view.Zoom * 100:N0}% (esperado {expected * 100:N0}%), imagem mudou {changed > 0}, o ponto debaixo do ponteiro andou {under:N1} pontos";
                     view.ResetZoom();
                     if (Math.Abs(view.Zoom - 1) > 0.001) { ok = false; detail += "; não voltou ao normal"; }
                 }

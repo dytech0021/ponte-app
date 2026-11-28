@@ -228,8 +228,49 @@ internal static partial class SelfTest
             return;
         }
 
-        reason = await Refused(password);
-        check("segunda sessão simultânea é recusada", reason.Length > 0, reason);
+        // Outra pessoa (outro aparelho, outra conta) com a sessão em andamento: recusada.
+        var otherConfig = AppConfig.Load(Path.Combine(dir, "perfil-outra-pessoa"));
+        otherConfig.RelayServer = relay ?? "";
+        otherConfig.KnownHosts.Clear();
+        Ticket.GiveTestTicket(otherConfig, "outra-pessoa@autoteste");
+        try
+        {
+            await (await ViewerSession.ConnectAsync(otherConfig, target, () => Task.FromResult<string?>(password), () => Task.FromResult(true), receivedBack, ct)).DisposeAsync();
+            reason = "";
+        }
+        catch (PonteException ex) { reason = ex.Message; }
+        check("segunda sessão simultânea de outra pessoa é recusada", reason.Contains("andamento"), reason);
+
+        // A mesma pessoa conectando de novo (o celular que saiu sem avisar): a nova assume e a antiga é encerrada com
+        // aviso (1.20.1). Antes ficava "Já existe uma sessão em andamento" até a antiga cair sozinha.
+        var oldClosed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.Closed += why => oldClosed.TrySetResult(why);
+        var oldSession = session;
+        string takeover = "";
+        try { session = await Connect(password); }
+        catch (PonteException ex) { takeover = ex.Message; }
+        string? oldReason = await Task.WhenAny(oldClosed.Task, Task.Delay(10000)) == oldClosed.Task ? oldClosed.Task.Result : null;
+        check("a mesma conta conectando de novo assume a sessão e a antiga é avisada",
+            takeover.Length == 0 && session != oldSession && host.Current is not null && oldReason == HostSession.ReplacedReason,
+            takeover.Length > 0 ? takeover : $"motivo na antiga: {oldReason ?? "não fechou em 10 s"}");
+        if (session != oldSession)
+        {
+            await oldSession.DisposeAsync();
+            firstFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var takenFrame = firstFrame;
+            session.FrameUpdated += () => takenFrame.TrySetResult();
+            pointer = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var takenPointer = pointer;
+            session.PointerChanged += payload => takenPointer.TrySetResult(payload);
+            session.PointerMoved += (x, y, inside) => reported = (x, y, inside);
+            session.SoundReceived += (samples, _, _) =>
+            {
+                Interlocked.Add(ref soundSamples, samples.Length);
+                foreach (short sample in samples) soundPeak = Math.Max(soundPeak, Math.Abs((int)sample));
+            };
+            session.Start();
+            check("a sessão que assumiu recebe imagem", await Task.WhenAny(takenFrame.Task, Task.Delay(15000)) == takenFrame.Task);
+        }
 
         // O ponteiro do mouse vem à parte da imagem: logo no começo e, depois, só quando muda de forma.
         byte[]? shape = await Task.WhenAny(pointer.Task, Task.Delay(5000)) == pointer.Task ? pointer.Task.Result : null;
