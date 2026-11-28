@@ -56,6 +56,8 @@ internal sealed class ViewerSession : IAsyncDisposable
     public bool HostHasSound { get; }
     /// <summary>Do outro lado está um celular (Ponte para Android 1.14.0 em diante).</summary>
     public bool HostIsPhone { get; }
+    /// <summary>O computador de lá recebe imagem e arquivos copiados (1.19.0 em diante).</summary>
+    public bool HostHasClipboardPlus { get; }
 
     /// <summary>Imagem atual da tela remota. Quem lê ou desenha precisa segurar <see cref="CanvasLock"/>.</summary>
     public Bitmap? Canvas { get; private set; }
@@ -72,7 +74,7 @@ internal sealed class ViewerSession : IAsyncDisposable
     public byte[]? LastPointer { get; private set; }
     public event Action<string>? Closed;
     public event Action<string>? FileReceived;
-    public event Action<string>? ClipboardReceived;
+    public event Action<ClipboardContent>? ClipboardReceived;
     /// <summary>Aviso vindo do computador controlado, para mostrar a quem está operando.</summary>
     public event Action<string>? Notice;
     /// <summary>O ponteiro do mouse de lá mudou de forma. O conteúdo é o de <see cref="RemotePointer.FromPayload"/>.</summary>
@@ -97,6 +99,7 @@ internal sealed class ViewerSession : IAsyncDisposable
         HostHasManagement = (result.Caps & Caps.Management) != 0;
         HostHasVideo = (result.Caps & Caps.Video) != 0;
         HostIsPhone = (result.Caps & Caps.Phone) != 0;
+        HostHasClipboardPlus = (result.Caps & Caps.ClipboardPlus) != 0;
         HostHasAllScreens = (result.Caps & Caps.AllScreens) != 0;
         HostHasSecureAttention = (result.Caps & Caps.SecureAttention) != 0;
         HostName = result.HostName ?? "";
@@ -130,7 +133,7 @@ internal sealed class ViewerSession : IAsyncDisposable
             handshake.CancelAfter(TimeSpan.FromSeconds(20));
             string ownKey = Convert.ToBase64String(config.Certificate.PublicKey.ExportSubjectPublicKeyInfo());
             await channel.SendJsonAsync(Msg.Hello, new HelloMsg(Environment.MachineName, Environment.UserName, Updater.Current.ToString(), ownKey,
-                Caps.Files | Caps.Cursor | Caps.Audio | Caps.Video, Resume: retrying, Ticket: config.Ticket), handshake.Token);
+                Caps.Files | Caps.Cursor | Caps.Audio | Caps.Video | Caps.ClipboardPlus, Resume: retrying, Ticket: config.Ticket), handshake.Token);
             var challenge = await channel.ExpectAsync<ChallengeMsg>(Msg.Challenge, handshake.Token);
             // O outro lado também precisa estar numa conta liberada. Sem bilhete, ele é anterior à 1.17.0 (e responder
             // sem senha abriria um pedido de aceite lá) ou ninguém entrou na conta nele: para aqui mesmo.
@@ -247,6 +250,7 @@ internal sealed class ViewerSession : IAsyncDisposable
         {
             _unexpected = true;
             using var files = new FileReceiver(_receiveDir);
+            files.ClipboardFilesReady += list => ClipboardReceived?.Invoke(new(Files: list));
             while (await _channel.ReadAsync(_stop.Token) is { } m)
             {
                 Interlocked.Exchange(ref _lastReceived, System.Diagnostics.Stopwatch.GetTimestamp());
@@ -279,9 +283,12 @@ internal sealed class ViewerSession : IAsyncDisposable
                             listener(samples, rate, channels);
                         break;
                     case Msg.Clipboard when m.Payload.Length <= 256 * 1024:
-                        ClipboardReceived?.Invoke(Encoding.UTF8.GetString(m.Payload));
+                        ClipboardReceived?.Invoke(new(Text: Encoding.UTF8.GetString(m.Payload)));
                         break;
-                    case Msg.FileStart or Msg.FileChunk or Msg.FileEnd:
+                    case Msg.ClipboardImage when m.Payload.Length <= ClipboardSender.MaxImage:
+                        ClipboardReceived?.Invoke(new(Png: m.Payload));
+                        break;
+                    case Msg.ClipboardFiles or Msg.FileStart or Msg.FileChunk or Msg.FileEnd:
                         if (files.Handle(m.Type, m.Payload) is { } path) FileReceived?.Invoke(path);
                         break;
                     case Msg.Notice when m.Payload.Length <= 2048:
@@ -500,7 +507,7 @@ internal sealed class ViewerSession : IAsyncDisposable
         }
     }
 
-    public Task SendClipboardAsync(string text) => Quiet(_channel.SendAsync(Msg.Clipboard, Encoding.UTF8.GetBytes(text), _stop.Token));
+    public Task SendClipboardAsync(ClipboardContent content) => Quiet(ClipboardSender.SendAsync(_channel, content, HostHasClipboardPlus, _stop.Token));
 
     public Task SendFileAsync(string path, IProgress<int>? progress) => FileSender.SendAsync(_channel, path, progress, _stop.Token);
 

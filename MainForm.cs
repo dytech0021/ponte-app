@@ -20,6 +20,8 @@ internal sealed class MainForm : Form
     private readonly System.Windows.Forms.Timer _updateTimer = new() { Interval = 15_000 };
     private SessionIndicator? _indicator;
     private string _lastRemoteClipboard = "";
+    // O número da área de transferência depois da última troca feita pelo próprio Ponte: essa não volta para lá.
+    private uint _ownClipboard;
     private UpdateManifest? _pendingUpdate;
     private string _pendingFile = "";
     private bool _checkingUpdate, _restarting, _closed, _applyingUpdate, _exitRequested, _systemShutdown;
@@ -61,7 +63,7 @@ internal sealed class MainForm : Form
         id.Font = new Font(Font.FontFamily, 22F, FontStyle.Bold);
         id.ForeColor = Ui.Accent;
         var copy = Ui.Button(local, "Copiar", 16, 98, 80);
-        copy.Click += (_, _) => SetClipboard(config.Id);
+        copy.Click += (_, _) => SetClipboard(new(Text: config.Id));
         Ui.Text(local, "Na mesma rede, use:", 16, 140, 288);
         var address = Ui.Text(local, LocalAddresses(), 16, 160, 288);
         address.ForeColor = Ui.Accent;
@@ -880,26 +882,72 @@ internal sealed class MainForm : Form
 
     private void OnLocalClipboardChanged()
     {
-        string text;
+        // O que acabou de chegar do outro lado não volta para lá.
+        if (Native.GetClipboardSequenceNumber() == _ownClipboard) return;
+        var hosted = _host.Current;
+        var viewers = _viewers.Where(v => v.ClipboardSync).ToList();
+        if (hosted is null && viewers.Count == 0) return;
+        ClipboardContent content;
         try
         {
-            if (!Clipboard.ContainsText()) return;
-            text = Clipboard.GetText();
+            if (Clipboard.ContainsFileDropList()) content = new(Files: [.. Clipboard.GetFileDropList().Cast<string>()]);
+            else if (Clipboard.ContainsImage())
+            {
+                using var image = Clipboard.GetImage();
+                if (image is null) return;
+                using var png = new MemoryStream();
+                image.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+                content = new(Png: png.ToArray());
+            }
+            else if (Clipboard.ContainsText())
+            {
+                string text = Clipboard.GetText();
+                if (text.Length == 0 || text.Length > 100_000 || text == _lastRemoteClipboard) return;
+                content = new(Text: text);
+            }
+            else return;
         }
         catch (ExternalException) { return; }
-        // O que acabou de chegar do outro lado não volta para lá.
-        if (text.Length == 0 || text.Length > 100_000 || text == _lastRemoteClipboard) return;
 
-        if (_host.Current is { } hosted) Forget(hosted.SendClipboardAsync(text));
-        foreach (var viewer in _viewers.Where(v => v.ClipboardSync)) _ = viewer.Session.SendClipboardAsync(text);
+        if (content.Files is { } copied)
+        {
+            // Os arquivos vão já na cópia, para o Ctrl+V de lá ser na hora; fora dos limites, só pelo "Enviar arquivo".
+            _ = Task.Run(() => ClipboardSender.Expand(copied)).ContinueWith(t =>
+            {
+                if (t.Result is null) Post(() => _status.Text = "Grande demais para copiar e colar (mais de 1 GB ou 5.000 arquivos): use \"Enviar arquivo\".");
+            });
+        }
+        if (hosted is not null) Forget(hosted.SendClipboardAsync(content));
+        foreach (var viewer in viewers) _ = viewer.Session.SendClipboardAsync(content);
     }
 
-    private void SetClipboard(string text)
+    private void SetClipboard(ClipboardContent content)
     {
-        if (text.Length == 0) return;
-        _lastRemoteClipboard = text;
-        try { Clipboard.SetText(text); }
+        try
+        {
+            if (content.Files is { Length: > 0 } files)
+            {
+                var list = new System.Collections.Specialized.StringCollection();
+                list.AddRange(files);
+                Clipboard.SetFileDropList(list);
+                _status.Text = files.Length == 1 ? $"Copiado lá: {Path.GetFileName(files[0])}. Cole com Ctrl+V." : $"Copiados lá: {files.Length} itens. Cole com Ctrl+V.";
+            }
+            else if (content.Png is { Length: > 0 } png)
+            {
+                using var stream = new MemoryStream(png);
+                using var image = Image.FromStream(stream);
+                Clipboard.SetImage(image);
+            }
+            else if (content.Text is { Length: > 0 } text)
+            {
+                _lastRemoteClipboard = text;
+                Clipboard.SetText(text);
+            }
+            else return;
+            _ownClipboard = Native.GetClipboardSequenceNumber();
+        }
         catch (ExternalException) { }
+        catch (ArgumentException) { } // imagem que não abre
     }
 
     private static async void Forget(Task task)

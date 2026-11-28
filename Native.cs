@@ -62,6 +62,10 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern short GetKeyState(int virtualKey);
 
+    /// <summary>Número que muda a cada troca da área de transferência: reconhece a troca feita pelo próprio Ponte.</summary>
+    [DllImport("user32.dll")]
+    public static extern uint GetClipboardSequenceNumber();
+
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetLastInputInfo(ref LASTINPUTINFO info);

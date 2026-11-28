@@ -61,7 +61,9 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
     public string SoundProblem => _capture?.Problem ?? "";
 
     public event Action<string>? FileReceived;
-    public event Action<string>? ClipboardReceived;
+    public event Action<ClipboardContent>? ClipboardReceived;
+    /// <summary>Quem acessa recebe imagem e arquivos copiados (Ponte 1.19.0 em diante).</summary>
+    private readonly bool _peerClipboardPlus = (hello.Caps.GetValueOrDefault() & Caps.ClipboardPlus) != 0;
 
     public void Stop(bool reconnect = false)
     {
@@ -111,7 +113,7 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
         if (reason.Length > 0) Interlocked.CompareExchange(ref _end, reason, null);
     }
 
-    public Task SendClipboardAsync(string text) => channel.SendAsync(Msg.Clipboard, Encoding.UTF8.GetBytes(text), _stop.Token);
+    public Task SendClipboardAsync(ClipboardContent content) => ClipboardSender.SendAsync(channel, content, _peerClipboardPlus, _stop.Token);
 
     public async Task SendFileAsync(string path, IProgress<int>? progress)
     {
@@ -546,6 +548,7 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
     private async Task ReadLoopAsync(CancellationToken ct)
     {
         using var files = new FileReceiver(receiveDir);
+        files.ClipboardFilesReady += list => ClipboardReceived?.Invoke(new(Files: list));
         while (await channel.ReadAsync(ct) is { } m)
         {
             var p = m.Payload;
@@ -568,9 +571,12 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
                     WarnIfBlocked(ct);
                     break;
                 case Msg.Clipboard when p.Length <= 256 * 1024:
-                    ClipboardReceived?.Invoke(Encoding.UTF8.GetString(p));
+                    ClipboardReceived?.Invoke(new(Text: Encoding.UTF8.GetString(p)));
                     break;
-                case Msg.FileStart or Msg.FileChunk or Msg.FileEnd:
+                case Msg.ClipboardImage when p.Length <= ClipboardSender.MaxImage:
+                    ClipboardReceived?.Invoke(new(Png: p));
+                    break;
+                case Msg.ClipboardFiles or Msg.FileStart or Msg.FileChunk or Msg.FileEnd:
                     Touch();
                     if (files.Handle(m.Type, p) is { } path) FileReceived?.Invoke(path);
                     break;
@@ -669,7 +675,7 @@ internal sealed class HostService(AppConfig config, bool standalone = false) : I
     public event Action<HostSession>? SessionStarted;
     public event Action<HostSession>? SessionEnded;
     public event Action<string>? FileReceived;
-    public event Action<string>? ClipboardReceived;
+    public event Action<ClipboardContent>? ClipboardReceived;
 
     public HostSession? Current => _managed?.Current ?? _current;
     private bool _relayOnline;
@@ -958,7 +964,8 @@ internal sealed class HostService(AppConfig config, bool standalone = false) : I
             }
 
             var screens = Screen.AllScreens.Select((s, i) => new ScreenInfo(i, s.Bounds.Width, s.Bounds.Height, s.Primary, s.Bounds.X, s.Bounds.Y)).ToArray();
-            int caps = Caps.Cursor | Caps.Video | Caps.Management | Caps.AllScreens | Caps.SecureAttention | Caps.TextFocus | (config.ShareSound && !WindowsHost.Agent ? Caps.Audio : 0);
+            int caps = Caps.Cursor | Caps.Video | Caps.Management | Caps.AllScreens | Caps.SecureAttention | Caps.TextFocus | (config.ShareSound && !WindowsHost.Agent ? Caps.Audio : 0)
+                       | (WindowsHost.Agent ? 0 : Caps.ClipboardPlus);
             await channel.SendJsonAsync(Msg.AuthResult, new AuthResultMsg(ok, reason, Environment.MachineName, screens, paired, Updater.Current.ToString(), caps), _cts.Token);
             if (session is null) return;
 

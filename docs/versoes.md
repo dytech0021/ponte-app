@@ -7,6 +7,12 @@ Regra que vale desde o começo: **toda mudança sai com um número novo**, porqu
 aceita versão maior que a dela, e dois executáveis com o mesmo número tornam impossível saber o que
 está em cada computador. Veja [operacao.md](operacao.md).
 
+## 1.19 — copiar e colar tudo
+
+| Versão | O que mudou |
+|---|---|
+| **1.19.0** | **Copiar e colar imagens, arquivos e pastas** entre os dois computadores, nos dois sentidos (antes só texto). Mensagens `ClipboardImage` e `ClipboardFiles` (veja [protocolo.md](protocolo.md), 6.5). |
+
 ## 1.17 — conta obrigatória e telas em janelas
 
 | Versão | O que mudou |

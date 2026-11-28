@@ -70,6 +70,102 @@ internal static partial class SelfTest
             exact && others && allowed && text == "Ctrl + Alt + Seta para a direita", $"exata {exact}, outras recusadas {others}, permitidas {allowed}, \"{text}\"");
     }
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SendMessageW(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+    /// <summary>
+    /// 1.20.0, numa área de verdade: a roda com Ctrl (a mensagem que o Windows manda) aproxima a imagem em volta do
+    /// ponteiro e não vai para lá; a imagem desenhada muda, e o que estava debaixo do ponteiro continua lá.
+    /// </summary>
+    private static void CheckZoomWindow(ViewerSession session, Checker check)
+    {
+        bool? ok = null;
+        string detail = "a janela de teste não respondeu";
+        var ui = new Thread(() =>
+        {
+            try
+            {
+                var area = Screen.PrimaryScreen!.WorkingArea;
+                using var form = new Form
+                {
+                    FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, ShowInTaskbar = false, TopMost = true,
+                    Bounds = new Rectangle(area.Right - 660, area.Top + 20, 640, 360),
+                };
+                using var view = new RemoteView(session) { Dock = DockStyle.Fill };
+                form.Controls.Add(view);
+                double reported = 1;
+                view.ZoomChanged += z => reported = z;
+                form.Show();
+                for (int i = 0; i < 100 && session.Canvas is null; i++) { Application.DoEvents(); Thread.Sleep(20); }
+                if (session.Canvas is null) { detail = "a sessão ainda não tinha imagem"; return; }
+                var size = view.ClientSize;
+                var spot = new Point(size.Width * 3 / 10, size.Height * 4 / 10);
+                using var before = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppRgb);
+                using var after = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppRgb);
+                lock (session.CanvasLock) view.DrawToBitmap(before, new Rectangle(Point.Empty, size));
+                var screen = view.PointToScreen(spot);
+                IntPtr position = (IntPtr)((screen.Y & 0xFFFF) << 16 | (screen.X & 0xFFFF));
+                // Quatro passos da roda para a frente, com Ctrl (MK_CONTROL) na mensagem.
+                for (int i = 0; i < 4; i++) SendMessageW(view.Handle, 0x020A, (IntPtr)(120 << 16 | 0x0008), position);
+                Application.DoEvents();
+                lock (session.CanvasLock)
+                {
+                    view.DrawToBitmap(after, new Rectangle(Point.Empty, size));
+                    var (changed, _) = Difference(before, after, new Rectangle(Point.Empty, size));
+                    // A imagem continua mudando lá (o relógio, o ponteiro), então "debaixo do ponteiro" é comparado
+                    // pela média de um quadradinho em volta dele, e não ponto a ponto.
+                    var box = new Rectangle(spot.X - 3, spot.Y - 3, 7, 7);
+                    var (_, under) = Difference(before, after, box);
+                    double expected = Math.Pow(1.25, 4);
+                    ok = Math.Abs(view.Zoom - expected) < 0.01 && Math.Abs(reported - expected) < 0.01 && changed > 0 && under < 40;
+                    detail = $"zoom {view.Zoom * 100:N0}% (esperado {expected * 100:N0}%), imagem mudou {changed > 0}, diferença debaixo do ponteiro {under:N1}";
+                    view.ResetZoom();
+                    if (Math.Abs(view.Zoom - 1) > 0.001) { ok = false; detail += "; não voltou ao normal"; }
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or ArgumentException or System.Runtime.InteropServices.ExternalException)
+            {
+                detail = ex.Message;
+            }
+        }) { IsBackground = true, Name = "ponte-teste-zoom" };
+        ui.SetApartmentState(ApartmentState.STA);
+        ui.Start();
+        ui.Join(20000);
+        check("Ctrl + roda do mouse numa janela de verdade aproxima em volta do ponteiro", ok == true, detail, skipped: ok is null);
+    }
+
+    // 1.20.0: o zoom (Ctrl + roda) mantém parado o que está debaixo do ponteiro, não sai da imagem e volta inteiro.
+    private static void CheckZoom(Checker check)
+    {
+        var whole = new Rectangle(0, 0, 1920, 1080);
+        var view = new Size(1100, 619);
+        var full = new RectangleF(0, 0, 1, 1);
+        var problems = new List<string>();
+        var cursor = new Point(830, 170);
+        RectangleF current = full;
+        for (int step = 0; step < 12; step++)
+        {
+            var before = RemoteView.Zoomed(whole, current);
+            var pixelBefore = RemoteView.ToRemote(cursor, view, whole.Width, whole.Height, before);
+            var dest = RemoteView.Fit(view, before.Width, before.Height);
+            var at = new PointF((cursor.X - dest.X) / (float)dest.Width, (cursor.Y - dest.Y) / (float)dest.Height);
+            current = RemoteView.ZoomAround(current, 1 / current.Width * 1.25, at);
+            var after = RemoteView.Zoomed(whole, current);
+            var pixelAfter = RemoteView.ToRemote(cursor, view, whole.Width, whole.Height, after);
+            // Debaixo do ponteiro, o mesmo ponto de lá (com a tolerância de um ponto da imagem ampliada).
+            double moved = Math.Max(Math.Abs(pixelAfter.X - pixelBefore.X) * (whole.Width - 1) / 65535.0, Math.Abs(pixelAfter.Y - pixelBefore.Y) * (whole.Height - 1) / 65535.0);
+            if (moved > 1.5) problems.Add($"passo {step}: o ponto debaixo do ponteiro andou {moved:N1}");
+            if (!whole.Contains(after)) problems.Add($"passo {step}: saiu da imagem ({after})");
+        }
+        double top = 1 / current.Width;
+        var corner = RemoteView.ZoomAround(new RectangleF(0.8f, 0.8f, 0.2f, 0.2f), 2, new PointF(1, 1));
+        if (corner.Right > 1.0001f || corner.Bottom > 1.0001f) problems.Add($"no canto saiu da imagem ({corner})");
+        var back = RemoteView.ZoomAround(current, 0.5, new PointF(0.3f, 0.6f));
+        if (RemoteView.Zoomed(whole, back) != whole) problems.Add("afastar até o fim não voltou à tela inteira");
+        check("zoom com Ctrl + roda mantém o ponto debaixo do ponteiro e volta à tela inteira",
+            problems.Count == 0 && Math.Abs(top - RemoteView.MaxZoom) < 0.001, problems.Count > 0 ? string.Join("; ", problems) : $"zoom máximo {top:N2}x");
+    }
+
     [System.Runtime.InteropServices.DllImport("gdi32.dll")]
     [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
     private static extern bool BitBlt(IntPtr target, int x, int y, int width, int height, IntPtr source, int sourceX, int sourceY, uint operation);

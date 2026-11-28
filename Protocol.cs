@@ -13,6 +13,11 @@ internal enum Msg : byte
     Frame = 10, Cursor = 11, Audio = 12, CursorPos = 13,
     Mouse = 20, Key = 21, Text = 22,
     Clipboard = 30,
+    /// <summary>1.19.0, os dois sentidos: imagem copiada (PNG). Só para quem declarou <see cref="Caps.ClipboardPlus"/>.</summary>
+    ClipboardImage = 31,
+    /// <summary>1.19.0, os dois sentidos: JSON com Count; os Count arquivos seguintes (FileStart, com o caminho relativo)
+    /// são arquivos copiados e vão para a área de transferência de quem recebe. Só para quem declarou <see cref="Caps.ClipboardPlus"/>.</summary>
+    ClipboardFiles = 32,
     FileStart = 40, FileChunk = 41, FileEnd = 42,
     Settings = 50, VideoStart = 51, VideoData = 52, VideoStatus = 53, VideoFeedback = 54,
     Notice = 60,
@@ -46,6 +51,9 @@ internal static class Caps
     /// <summary>1.17.1. Visualizador: quer saber quando o foco entra num campo de texto (abre o teclado do celular).
     /// Controlado: manda <see cref="Msg.TextFocus"/>.</summary>
     public const int TextFocus = 256;
+    /// <summary>1.19.0, os dois lados: entende <see cref="Msg.ClipboardImage"/> e <see cref="Msg.ClipboardFiles"/> (copiar e colar
+    /// imagens, arquivos e pastas). Sem este bit do outro lado, só o texto vai.</summary>
+    public const int ClipboardPlus = 512;
 }
 
 /// <summary>Teclas que um celular controlado entende como os botões dele (1.14.0).</summary>
@@ -85,6 +93,8 @@ internal sealed record AuthResultMsg(bool Ok, string Reason, string HostName, Sc
 /// </summary>
 internal sealed record SettingsMsg(int Screen, int Quality, bool Audio = false, VideoOptions? Video = null, int? IdleSeconds = null);
 internal sealed record FileStartMsg(string Name, long Size);
+/// <summary>Quantos arquivos copiados vêm a seguir (1.19.0).</summary>
+internal sealed record ClipboardFilesMsg(int Count);
 
 /// <summary>
 /// Mensagens sobre o fluxo cifrado: 1 byte de tipo, 4 de tamanho e o conteúdo.

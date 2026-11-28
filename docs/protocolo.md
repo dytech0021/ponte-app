@@ -240,6 +240,8 @@ para 64 MiB. Inteiros dentro do conteúdo são little-endian.
 | 21 | Key | visualizador → controlado | binário, seção 6.3 |
 | 22 | Text | visualizador → controlado | texto UTF-8, seção 6.8. *Desde a 1.3.0.* |
 | 30 | Clipboard | os dois | texto UTF-8 |
+| 31 | ClipboardImage | os dois | PNG, seção 6.5. *Desde a 1.19.0.* |
+| 32 | ClipboardFiles | os dois | JSON, seção 6.5. *Desde a 1.19.0.* |
 | 40 | FileStart | os dois | JSON |
 | 41 | FileChunk | os dois | bytes do arquivo |
 | 42 | FileEnd | os dois | vazio |
@@ -464,6 +466,22 @@ verdadeiro, e só se o dono do computador controlado não o tiver desligado nas 
 
 Texto em UTF-8. O receptor ignora mensagens acima de 256 KiB; o emissor não envia textos com mais
 de 100.000 caracteres.
+
+Desde a 1.19.0 também vão imagens, arquivos e pastas, mas só para quem declarou o bit `512`
+(`ClipboardPlus`) de `Caps`, no `Hello` ou no `AuthResult`; para um Ponte anterior vai só o texto.
+
+- **`ClipboardImage` (31):** a imagem copiada, em PNG, até 32 MiB. Quem recebe a põe na área de
+  transferência.
+- **`ClipboardFiles` (32):** JSON `{ "Count": n }` (de 1 a 5.000), seguido de `n` arquivos com as
+  mensagens da seção 6.6, cujo `Name` é o caminho relativo ao que foi copiado (`pasta/sub/arquivo.txt`,
+  com `/`). Quem recebe grava numa pasta nova em `%TEMP%\Ponte\Copiado` (cada parte do caminho passa
+  pelo mesmo filtro do nome, sem `..`) e, quando chega o último, põe o primeiro nível na área de
+  transferência, para o Ctrl+V no Explorer. Um arquivo que falha no meio desfaz a cópia inteira. Quem
+  envia segura o envio de arquivos durante a cópia toda (nada se mistura) e não envia mais de 1 GiB de
+  uma vez; um arquivo que não abre lá vai vazio, para a contagem fechar. As pastas copiadas há mais de um
+  dia são apagadas na cópia seguinte.
+
+Os arquivos vão logo na cópia, não no Ctrl+V: o Windows só cola arquivos que já existem no disco.
 
 ### 6.6 Arquivos (tipos 40, 41, 42)
 

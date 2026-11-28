@@ -24,6 +24,11 @@ insert into public.ponte_liberados (email, admin, liberado_por)
 values ('3dcartola@gmail.com', false, 'dyegofreeride2@gmail.com')
 on conflict (email) do nothing;
 
+-- Liberado pelo dono em 11/11/2026 (sem ser administrador).
+insert into public.ponte_liberados (email, admin, liberado_por)
+values ('akitoshi2@hotmail.com', false, 'dyegofreeride2@gmail.com')
+on conflict (email) do nothing;
+
 -- E-mail confirmado da conta que chamou (nulo se não houver conta ou o e-mail não foi confirmado).
 create or replace function public.ponte_email()
 returns text

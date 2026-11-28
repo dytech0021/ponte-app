@@ -8,7 +8,7 @@ celular, veja [android.md](android.md); pelo iPhone ou por um navegador,
 ## 1. O que é
 
 O Ponte permite ver a tela de outro computador com Windows e controlá-lo com o seu mouse e teclado,
-ouvir o som dele, enviar e receber arquivos e copiar e colar texto entre os dois. O mesmo `Ponte.exe`
+ouvir o som dele, enviar e receber arquivos e copiar e colar entre os dois (texto, imagens, arquivos e pastas). O mesmo `Ponte.exe`
 serve para acessar e para ser acessado; não há instalação, basta abrir o arquivo.
 
 ## 2. Requisitos
@@ -205,7 +205,7 @@ segundo, consumo de rede e, no modo vídeo, o estado da codificação.
 | Tela cheia | A tela do outro computador ocupa o monitor inteiro, sem borda e sem barras. A barra de comandos aparece por cima da imagem quando o mouse encosta no alto da tela. |
 | Enviar arquivo... | Envia um arquivo, que fica em `Downloads\Ponte` do outro computador. Limite de 8 GB por arquivo. |
 | Salvar imagem... | Grava em PNG o que a tela remota está mostrando. |
-| Área de transferência | Ligado, o texto copiado num computador pode ser colado no outro. Só texto. |
+| Área de transferência | Ligado, o que é copiado num computador pode ser colado no outro com Ctrl+V: texto, imagens (um print, por exemplo) e, desde a 1.19.0, arquivos e pastas copiados no Explorador de Arquivos. Os arquivos vão logo na cópia (até 1 GB e 5.000 arquivos de uma vez; acima disso, use **Enviar arquivo**). Imagens e arquivos precisam do Ponte 1.19.0 nos dois computadores; com um anterior do outro lado, só o texto passa. |
 | Som | Ligado, você ouve o que o outro computador está tocando. Veja a seção 10. |
 | Desconectar | Encerra a sessão. |
 

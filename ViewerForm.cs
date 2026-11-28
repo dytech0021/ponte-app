@@ -166,13 +166,77 @@ internal sealed class RemoteView : Control
     {
         _crop = crop;
         _cropAspect = wholeAspect;
+        _zoomView = new RectangleF(0, 0, 1, 1);
         Invalidate();
     }
 
     public void ClearCrop() => SetCrop(new RectangleF(0, 0, 1, 1), 0);
 
-    /// <summary>O pedaço da imagem de <paramref name="w"/> por <paramref name="h"/> pixels que esta área mostra.</summary>
-    public Rectangle Source(int w, int h) => Source(_crop, _cropAspect, w, h);
+    /// <summary>O pedaço da imagem de <paramref name="w"/> por <paramref name="h"/> pixels que esta área mostra (com o zoom).</summary>
+    public Rectangle Source(int w, int h) => Zoomed(Source(_crop, _cropAspect, w, h), _zoomView);
+
+    // ---------- zoom (1.20.0): Ctrl + roda do mouse aproxima e afasta aqui, sem mandar nada para lá ----------
+
+    public const double MaxZoom = 8;
+    // O pedaço visível, em frações do que a área mostraria sem zoom (a tela inteira, ou a tela desta janela).
+    private RectangleF _zoomView = new(0, 0, 1, 1);
+    public double Zoom => 1 / _zoomView.Width;
+    /// <summary>O zoom mudou (1 é sem zoom).</summary>
+    public event Action<double>? ZoomChanged;
+
+    /// <summary>O pedaço <paramref name="view"/> (em frações) do retângulo <paramref name="whole"/>, em pixels.</summary>
+    public static Rectangle Zoomed(Rectangle whole, RectangleF view)
+    {
+        if (view.Width >= 1 && view.Height >= 1) return whole;
+        int width = Math.Clamp((int)Math.Round(view.Width * whole.Width), 1, whole.Width);
+        int height = Math.Clamp((int)Math.Round(view.Height * whole.Height), 1, whole.Height);
+        int left = Math.Clamp((int)Math.Round(view.X * whole.Width), 0, whole.Width - width);
+        int top = Math.Clamp((int)Math.Round(view.Y * whole.Height), 0, whole.Height - height);
+        return new Rectangle(whole.X + left, whole.Y + top, width, height);
+    }
+
+    /// <summary>
+    /// O pedaço visível depois de ir para o zoom <paramref name="zoom"/> mantendo parado o ponto que está em
+    /// <paramref name="at"/> (frações do pedaço visível agora, 0 a 1): o que está debaixo do ponteiro continua debaixo dele.
+    /// </summary>
+    public static RectangleF ZoomAround(RectangleF view, double zoom, PointF at)
+    {
+        zoom = Math.Clamp(zoom, 1, MaxZoom);
+        float size = (float)(1 / zoom);
+        if (size >= 0.9999f) return new RectangleF(0, 0, 1, 1);
+        float pointX = view.X + at.X * view.Width, pointY = view.Y + at.Y * view.Height;
+        float x = Math.Clamp(pointX - at.X * size, 0, 1 - size), y = Math.Clamp(pointY - at.Y * size, 0, 1 - size);
+        return new RectangleF(x, y, size, size);
+    }
+
+    /// <summary>Aproxima (passos positivos) ou afasta, mantendo parado o que está debaixo de <paramref name="p"/>.</summary>
+    public void ZoomBy(int steps, Point p)
+    {
+        int w, h;
+        lock (_session.CanvasLock)
+        {
+            if (_session.Canvas is null) return;
+            (w, h) = (_session.Canvas.Width, _session.Canvas.Height);
+        }
+        var shown = Source(w, h);
+        var dest = Fit(shown.Width, shown.Height);
+        var at = new PointF(Math.Clamp((p.X - dest.X) / (float)dest.Width, 0, 1), Math.Clamp((p.Y - dest.Y) / (float)dest.Height, 0, 1));
+        double before = Zoom;
+        var next = ZoomAround(_zoomView, before * Math.Pow(1.25, steps), at);
+        if (next == _zoomView) return;
+        _zoomView = next;
+        Invalidate();
+        ZoomChanged?.Invoke(Zoom);
+    }
+
+    /// <summary>Volta a mostrar tudo.</summary>
+    public void ResetZoom()
+    {
+        if (_zoomView.Width >= 1) return;
+        _zoomView = new RectangleF(0, 0, 1, 1);
+        Invalidate();
+        ZoomChanged?.Invoke(1);
+    }
 
     /// <summary>O mesmo cálculo sem precisar de um controle (o autoteste roda fora da linha de execução das janelas).</summary>
     public static Rectangle Source(RectangleF crop, double wholeAspect, int w, int h)
@@ -277,6 +341,28 @@ internal sealed class RemoteView : Control
         _pendingMove = null;
         int action = e.Button switch { MouseButtons.Left => 2, MouseButtons.Right => 4, MouseButtons.Middle => 6, _ => 0 };
         SendMouse(e.Location, action);
+    }
+
+    // Ctrl + roda é o zoom daqui (o mesmo vale para o gesto de pinça do touchpad, que o Windows entrega assim); a roda
+    // sem Ctrl vai para lá. Os pedaços de roda de mouses de rolagem fina são somados até dar um passo.
+    // O Ctrl vem da própria mensagem da roda (como estava no momento do giro), e não do estado do teclado agora.
+    private int _zoomWheel;
+
+    protected override void WndProc(ref Message m)
+    {
+        const int WM_MOUSEWHEEL = 0x020A, MK_CONTROL = 0x0008;
+        if (m.Msg == WM_MOUSEWHEEL && ((long)m.WParam & MK_CONTROL) != 0)
+        {
+            int delta = (short)(((long)m.WParam >> 16) & 0xFFFF);
+            var p = PointToClient(new Point((short)((long)m.LParam & 0xFFFF), (short)(((long)m.LParam >> 16) & 0xFFFF)));
+            _zoomWheel += delta;
+            int steps = _zoomWheel / 120;
+            _zoomWheel -= steps * 120;
+            if (steps != 0) ZoomBy(steps, p);
+            m.Result = IntPtr.Zero;
+            return;
+        }
+        base.WndProc(ref m);
     }
 
     protected override void OnMouseWheel(MouseEventArgs e) => SendMouse(e.Location, 7, e.Delta);
@@ -475,6 +561,8 @@ internal sealed class ViewerForm : Form
         _switchKeys = (Keys)(config?.SwitchScreenKeys ?? 0);
         _view.SwitchKeys = session.Screens.Length > 1 ? _switchKeys : Keys.None;
         _view.SwitchRequested += NextScreen;
+        _view.ZoomChanged += zoom => _status.Text = zoom <= 1.001 ? "Zoom desfeito: a tela inteira de novo."
+            : $"Zoom {zoom * 100:N0}%. Ctrl + roda do mouse para trás afasta.";
         UpdateSwitchItem();
         // Perfis: escolher um aplica a qualidade e o vídeo dele; mudar a qualidade ou o vídeo muda o perfil em uso.
         _profileButton = new ToolStripDropDownButton { ToolTipText = "Perfil de transmissão: o que for mudado nele fica guardado para as próximas conexões" };
@@ -572,7 +660,7 @@ internal sealed class ViewerForm : Form
         file.Click += async (_, _) => await SendFileAsync();
         var shot = new ToolStripButton("Salvar imagem...") { DisplayStyle = ToolStripItemDisplayStyle.Text };
         shot.Click += (_, _) => SaveImage();
-        _clipboard = new ToolStripButton("Área de transferência") { DisplayStyle = ToolStripItemDisplayStyle.Text, CheckOnClick = true, Checked = true, ToolTipText = "Copiar e colar texto entre os dois computadores" };
+        _clipboard = new ToolStripButton("Área de transferência") { DisplayStyle = ToolStripItemDisplayStyle.Text, CheckOnClick = true, Checked = true, ToolTipText = "Copiar e colar entre os dois computadores: texto, imagens, arquivos e pastas" };
 
         // Com os dois lados na mesma máquina, o som tocado aqui seria capturado de novo e repetido sem fim.
         bool sameMachine = config is not null && session.Fingerprint == Security.Fingerprint(config.Certificate);

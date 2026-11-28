@@ -45,7 +45,7 @@ internal static partial class SelfTest
         try
         {
             // --so-quadro: só a codificação e a decodificação do quadro, sem rede, sem mouse e sem som (segundos).
-            if (onlyFrame) { CheckFrameBands(Check); CheckSwitchKeys(Check); }
+            if (onlyFrame) { CheckFrameBands(Check); CheckSwitchKeys(Check); CheckZoom(Check); }
             else if (onlyAccount) await CheckAccountAsync(dir, Check);
             else await RunChecksAsync(dir, relay, Check, onlyVideo);
         }
@@ -139,6 +139,7 @@ internal static partial class SelfTest
         check("arquivo que não é APK não passa pela conferência de assinatura", AndroidApp.SignerDigest(RandomNumberGenerator.GetBytes(4096)) is null);
         CheckFrameBands(check);
         CheckSwitchKeys(check);
+        CheckZoom(check);
         if (!onlyVideo) await CheckAccountAsync(dir, check);
         if (relay is not null) await CheckAndroidAppAsync(viewerConfig, check);
 
@@ -285,6 +286,7 @@ internal static partial class SelfTest
             onText is null ? "a janela de teste não ficou em primeiro plano" : $"caixa de texto={onText}, botão={onButton}", skipped: onText is null);
 
         await Task.Run(() => CheckPartialRepaint(session, check));
+        await Task.Run(() => CheckZoomWindow(session, check));
 
         // 3. Mouse: move o cursor de verdade, confere e devolve ao lugar.
         var notice = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -414,11 +416,41 @@ internal static partial class SelfTest
 
         // 6. Área de transferência: confere a entrega do texto sem mexer na área de transferência real.
         var clip = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.ClipboardReceived += text => clip.TrySetResult(text);
+        host.ClipboardReceived += content => clip.TrySetResult(content.Text ?? "");
         const string sample = "Ponte: texto de teste, com acentuação";
-        await session.SendClipboardAsync(sample);
+        await session.SendClipboardAsync(new(Text: sample));
         string? got = await Task.WhenAny(clip.Task, Task.Delay(5000)) == clip.Task ? clip.Task.Result : null;
         check("texto copiado chega ao outro lado", got == sample, got ?? "não chegou");
+
+        // 6b. Imagem e arquivos copiados (1.19.0), nos dois sentidos: a imagem chega igual, e os arquivos com as pastas.
+        var pngSample = RandomNumberGenerator.GetBytes(50_000);
+        var image = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.ClipboardReceived += content => { if (content.Png is { } png) image.TrySetResult(png); };
+        await session.SendClipboardAsync(new(Png: pngSample));
+        byte[]? gotImage = await Task.WhenAny(image.Task, Task.Delay(5000)) == image.Task ? image.Task.Result : null;
+        check("imagem copiada chega ao outro lado", gotImage is not null && gotImage.AsSpan().SequenceEqual(pngSample), gotImage is null ? "não chegou" : $"{gotImage.Length} bytes");
+
+        string copied = Path.Combine(dir, "copiado");
+        Directory.CreateDirectory(Path.Combine(copied, "sub pasta"));
+        File.WriteAllBytes(Path.Combine(copied, "a.bin"), data);
+        File.WriteAllText(Path.Combine(copied, "sub pasta", "b.txt"), "olá");
+        string loose = Path.Combine(dir, "solto.txt");
+        File.WriteAllText(loose, "arquivo solto");
+        foreach (var (name, from, to) in new[] {
+            ("visualizador → controlado", (Func<ClipboardContent, Task>)(c => session.SendClipboardAsync(c)), (Action<Action<ClipboardContent>>)(h => host.ClipboardReceived += h)),
+            ("controlado → visualizador", c => host.Current!.SendClipboardAsync(c), h => session.ClipboardReceived += h) })
+        {
+            var files = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            to(content => { if (content.Files is { } list) files.TrySetResult(list); });
+            await from(new(Files: [copied, loose]));
+            string[]? list = await Task.WhenAny(files.Task, Task.Delay(10000)) == files.Task ? files.Task.Result : null;
+            string folder = list?.FirstOrDefault(p => Path.GetFileName(p) == "copiado") ?? "";
+            check($"pasta e arquivo copiados chegam ({name})",
+                list?.Length == 2 && list.Any(p => File.Exists(p) && File.ReadAllText(p) == "arquivo solto") &&
+                File.Exists(Path.Combine(folder, "a.bin")) && File.ReadAllBytes(Path.Combine(folder, "a.bin")).AsSpan().SequenceEqual(data) &&
+                File.ReadAllText(Path.Combine(folder, "sub pasta", "b.txt")) == "olá",
+                list is null ? "não chegou" : string.Join(" | ", list));
+        }
 
         // 7. Encerramento
         await session.DisposeAsync();
