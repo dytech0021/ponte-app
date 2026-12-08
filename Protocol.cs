@@ -18,6 +18,12 @@ internal enum Msg : byte
     /// <summary>1.19.0, os dois sentidos: JSON com Count; os Count arquivos seguintes (FileStart, com o caminho relativo)
     /// são arquivos copiados e vão para a área de transferência de quem recebe. Só para quem declarou <see cref="Caps.ClipboardPlus"/>.</summary>
     ClipboardFiles = 32,
+    /// <summary>1.21.0, de quem manda os arquivos copiados: a cópia parou no meio (copiaram outra coisa, ou lá recusaram);
+    /// quem recebe descarta o que chegou dela. Só para quem declarou <see cref="Caps.BigClipboard"/>.</summary>
+    ClipboardFilesStop = 33,
+    /// <summary>1.21.0, de quem recebe os arquivos copiados: não dá para receber a cópia (falta espaço, por exemplo); o texto
+    /// é o motivo. Quem manda para, e manda <see cref="ClipboardFilesStop"/>. Só para quem declarou <see cref="Caps.BigClipboard"/>.</summary>
+    ClipboardFilesRefused = 34,
     FileStart = 40, FileChunk = 41, FileEnd = 42,
     Settings = 50, VideoStart = 51, VideoData = 52, VideoStatus = 53, VideoFeedback = 54,
     Notice = 60,
@@ -54,6 +60,9 @@ internal static class Caps
     /// <summary>1.19.0, os dois lados: entende <see cref="Msg.ClipboardImage"/> e <see cref="Msg.ClipboardFiles"/> (copiar e colar
     /// imagens, arquivos e pastas). Sem este bit do outro lado, só o texto vai.</summary>
     public const int ClipboardPlus = 512;
+    /// <summary>1.21.0, os dois lados: cópias de arquivos até 10 GB e 100.000 arquivos, com o total no anúncio,
+    /// <see cref="Msg.ClipboardFilesStop"/> e <see cref="Msg.ClipboardFilesRefused"/>. Sem este bit do outro lado, valem 1 GB e 5.000.</summary>
+    public const int BigClipboard = 1024;
 }
 
 /// <summary>Teclas que um celular controlado entende como os botões dele (1.14.0).</summary>
@@ -93,8 +102,8 @@ internal sealed record AuthResultMsg(bool Ok, string Reason, string HostName, Sc
 /// </summary>
 internal sealed record SettingsMsg(int Screen, int Quality, bool Audio = false, VideoOptions? Video = null, int? IdleSeconds = null);
 internal sealed record FileStartMsg(string Name, long Size);
-/// <summary>Quantos arquivos copiados vêm a seguir (1.19.0).</summary>
-internal sealed record ClipboardFilesMsg(int Count);
+/// <summary>Quantos arquivos copiados vêm a seguir (1.19.0); Bytes (1.21.0) é o total deles, para quem recebe conferir o espaço e mostrar o andamento.</summary>
+internal sealed record ClipboardFilesMsg(int Count, long Bytes = 0);
 
 /// <summary>
 /// Mensagens sobre o fluxo cifrado: 1 byte de tipo, 4 de tamanho e o conteúdo.
@@ -106,7 +115,20 @@ internal sealed class Channel(Stream stream) : IAsyncDisposable
 
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     public readonly SemaphoreSlim FileLock = new(1, 1);
+    // A cópia de arquivos que está indo por este canal (1.21.0): uma cópia nova, ou a recusa de lá, a interrompe.
+    private CancellationTokenSource? _outgoingCopy;
     public int Limit = 8 * 1024;
+
+    public void StartOutgoingCopy(CancellationTokenSource copy) => CancelCopy(Interlocked.Exchange(ref _outgoingCopy, copy));
+    public void EndOutgoingCopy(CancellationTokenSource copy) => Interlocked.CompareExchange(ref _outgoingCopy, null, copy);
+    /// <summary>Interrompe a cópia de arquivos que está indo. Ela para entre um pedaço e outro, nunca no meio de uma mensagem.</summary>
+    public void StopOutgoingCopy() => CancelCopy(Volatile.Read(ref _outgoingCopy));
+
+    private static void CancelCopy(CancellationTokenSource? copy)
+    {
+        try { copy?.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
     public long BytesReceived, BytesSent;
 
     // Até este tamanho o cabeçalho e o conteúdo saem numa escrita só. Em duas, cada movimento de mouse, tecla e trecho

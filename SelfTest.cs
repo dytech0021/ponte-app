@@ -493,6 +493,9 @@ internal static partial class SelfTest
                 list is null ? "não chegou" : string.Join(" | ", list));
         }
 
+        // 6c. Cópia de pasta grande (1.21.0): mais de 1 GB, andamento, interrupção e falta de espaço.
+        await CheckBigCopyAsync(host, session, dir, check);
+
         // 7. Encerramento
         await session.DisposeAsync();
         check("sessão termina no computador controlado", await WaitAsync(() => host.Current is null));

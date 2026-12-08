@@ -86,6 +86,8 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
     public event Action<ClipboardContent>? ClipboardReceived;
     /// <summary>Quem acessa recebe imagem e arquivos copiados (Ponte 1.19.0 em diante).</summary>
     private readonly bool _peerClipboardPlus = (hello.Caps.GetValueOrDefault() & Caps.ClipboardPlus) != 0;
+    /// <summary>Quem acessa recebe cópias de arquivos até 10 GB e sabe interromper e recusar uma (1.21.0 em diante).</summary>
+    private readonly bool _peerBigClipboard = (hello.Caps.GetValueOrDefault() & Caps.BigClipboard) != 0;
 
     public void Stop(bool reconnect = false)
     {
@@ -135,7 +137,21 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
         if (reason.Length > 0) Interlocked.CompareExchange(ref _end, reason, null);
     }
 
-    public Task SendClipboardAsync(ClipboardContent content) => ClipboardSender.SendAsync(channel, content, _peerClipboardPlus, _stop.Token);
+    public async Task SendClipboardAsync(ClipboardContent content)
+    {
+        // Arquivos copiados indo contam como uso, como no "Enviar arquivo": uma cópia de 10 GB não encerra a sessão por falta de uso.
+        bool files = content.Files is { Length: > 0 };
+        if (files) Interlocked.Increment(ref _sendingFiles);
+        try { await ClipboardSender.SendAsync(channel, content, _peerClipboardPlus, _peerBigClipboard, _stop.Token); }
+        finally
+        {
+            if (files)
+            {
+                Interlocked.Decrement(ref _sendingFiles);
+                Touch();
+            }
+        }
+    }
 
     public async Task SendFileAsync(string path, IProgress<int>? progress)
     {
@@ -572,6 +588,11 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
     {
         using var files = new FileReceiver(receiveDir);
         files.ClipboardFilesReady += list => ClipboardReceived?.Invoke(new(Files: list));
+        files.ClipboardRefused += reason =>
+        {
+            SessionLog.Write($"controlado: cópia de arquivos de {PeerName} recusada aqui: {reason}");
+            if (_peerBigClipboard) _ = Quiet(channel.SendAsync(Msg.ClipboardFilesRefused, Encoding.UTF8.GetBytes(reason), ct));
+        };
         while (await channel.ReadAsync(ct) is { } m)
         {
             var p = m.Payload;
@@ -599,9 +620,14 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
                 case Msg.ClipboardImage when p.Length <= ClipboardSender.MaxImage:
                     ClipboardReceived?.Invoke(new(Png: p));
                     break;
-                case Msg.ClipboardFiles or Msg.FileStart or Msg.FileChunk or Msg.FileEnd:
+                case Msg.ClipboardFiles or Msg.ClipboardFilesStop or Msg.FileStart or Msg.FileChunk or Msg.FileEnd:
                     Touch();
                     if (files.Handle(m.Type, p) is { } path) FileReceived?.Invoke(path);
+                    break;
+                case Msg.ClipboardFilesRefused when p.Length <= 2048:
+                    // Lá não deu para receber a cópia (falta espaço): ela para aqui.
+                    channel.StopOutgoingCopy();
+                    SessionLog.Write($"controlado: {PeerName} não recebeu a cópia de arquivos: {Encoding.UTF8.GetString(p)}");
                     break;
                 case Msg.Settings:
                     var s = Channel.FromJson<SettingsMsg>(p);
@@ -997,7 +1023,7 @@ internal sealed class HostService(AppConfig config, bool standalone = false) : I
 
             var screens = Screen.AllScreens.Select((s, i) => new ScreenInfo(i, s.Bounds.Width, s.Bounds.Height, s.Primary, s.Bounds.X, s.Bounds.Y)).ToArray();
             int caps = Caps.Cursor | Caps.Video | Caps.Management | Caps.AllScreens | Caps.SecureAttention | Caps.TextFocus | (config.ShareSound && !WindowsHost.Agent ? Caps.Audio : 0)
-                       | (WindowsHost.Agent ? 0 : Caps.ClipboardPlus);
+                       | (WindowsHost.Agent ? 0 : Caps.ClipboardPlus | Caps.BigClipboard);
             await channel.SendJsonAsync(Msg.AuthResult, new AuthResultMsg(ok, reason, Environment.MachineName, screens, paired, Updater.Current.ToString(), caps), _cts.Token);
             if (session is null) return;
 

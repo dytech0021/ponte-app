@@ -716,6 +716,9 @@ internal sealed class ViewerForm : Form
         session.Reconnected += () => Post(() => { _automaticQuality.Reset(); _view.RequestRepaint(); Apply(); });
         session.FileReceived += path => Post(() => _status.Text = $"Arquivo recebido: {path}");
         session.Notice += text => Post(() => _status.Text = text);
+        session.CopyStatus += text => Post(() => _status.Text = text);
+        // Com a área de transferência compartilhada desligada, uma cópia de arquivos de lá (até 10 GB) nem vem.
+        _clipboard.CheckedChanged += (_, _) => session.AcceptsCopies = _clipboard.Checked;
         session.PointerChanged += payload => Post(() => _view.SetPointer(payload));
         session.SoundReceived += (samples, rate, channels) =>
         {

@@ -914,7 +914,7 @@ internal sealed class MainForm : Form
             // Os arquivos vão já na cópia, para o Ctrl+V de lá ser na hora; fora dos limites, só pelo "Enviar arquivo".
             _ = Task.Run(() => ClipboardSender.Expand(copied)).ContinueWith(t =>
             {
-                if (t.Result is null) Post(() => _status.Text = "Grande demais para copiar e colar (mais de 1 GB ou 5.000 arquivos): use \"Enviar arquivo\".");
+                if (t.Result is null) Post(() => _status.Text = "Grande demais para copiar e colar (mais de 10 GB ou 100.000 arquivos): use \"Enviar arquivo\".");
             });
         }
         if (hosted is not null) Forget(hosted.SendClipboardAsync(content));
