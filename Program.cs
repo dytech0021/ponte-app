@@ -99,7 +99,7 @@ internal static class Program
         if (Arg(args, "--atualizar-agora") is { } updateLog) return UpdateNow(updateLog, args);
         if (Arg(args, "--janela-teste") is { } seconds) return TestWindow(int.TryParse(seconds, out int s) ? Math.Clamp(s, 5, 300) : 30);
         if (Arg(args, "--autoteste") is { } testDir)
-            return Task.Run(() => SelfTest.RunAsync(testDir, Arg(args, "--relay"), args.Contains("--so-video"), args.Contains("--so-conta"), args.Contains("--so-quadro"))).GetAwaiter().GetResult();
+            return Task.Run(() => SelfTest.RunAsync(testDir, Arg(args, "--relay"), args.Contains("--so-video"), args.Contains("--so-conta"), args.Contains("--so-quadro"), args.Contains("--so-colar"))).GetAwaiter().GetResult();
         if (Arg(args, "--demo") is { } demoDir) return Demo(demoDir, args);
 
         var config = AppConfig.Load(Arg(args, "--perfil"));

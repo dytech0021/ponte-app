@@ -88,6 +88,11 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
     private readonly bool _peerClipboardPlus = (hello.Caps.GetValueOrDefault() & Caps.ClipboardPlus) != 0;
     /// <summary>Quem acessa recebe cópias de arquivos até 10 GB e sabe interromper e recusar uma (1.21.0 em diante).</summary>
     private readonly bool _peerBigClipboard = (hello.Caps.GetValueOrDefault() & Caps.BigClipboard) != 0;
+    /// <summary>Quem acessa aceita cópias grandes oferecidas, que vão no Ctrl+V de lá (1.22.0 em diante).</summary>
+    private readonly bool _peerClipboardOffer = (hello.Caps.GetValueOrDefault() & Caps.ClipboardOffer) != 0;
+    // Os pedidos de pedaços das cópias oferecidas, atendidos fora do laço de leitura (que segue com o mouse e o teclado).
+    private readonly System.Threading.Channels.Channel<byte[]> _offerReads =
+        System.Threading.Channels.Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
 
     public void Stop(bool reconnect = false)
     {
@@ -142,7 +147,11 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
         // Arquivos copiados indo contam como uso, como no "Enviar arquivo": uma cópia de 10 GB não encerra a sessão por falta de uso.
         bool files = content.Files is { Length: > 0 };
         if (files) Interlocked.Increment(ref _sendingFiles);
-        try { await ClipboardSender.SendAsync(channel, content, _peerClipboardPlus, _peerBigClipboard, _stop.Token); }
+        try
+        {
+            if (files && _peerClipboardOffer) await SendFilesOrOfferAsync(content.Files!);
+            else await ClipboardSender.SendAsync(channel, content, _peerClipboardPlus, _peerBigClipboard, _stop.Token);
+        }
         finally
         {
             if (files)
@@ -151,6 +160,80 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
                 Touch();
             }
         }
+    }
+
+    /// <summary>
+    /// 1.22.0: até 1 GB e 5.000 arquivos, a cópia vai já (o Ctrl+V de lá é na hora e cola em qualquer programa). Acima,
+    /// até 300 GB, ela fica oferecida: nada vai até o Ctrl+V de lá, e aí cada arquivo vem direto para o destino.
+    /// </summary>
+    private async Task SendFilesOrOfferAsync(string[] roots)
+    {
+        var ct = _stop.Token;
+        channel.StopOutgoingCopy();
+        var small = await Task.Run(() => ClipboardSender.Expand(roots, ClipboardSender.OldMaxBytes, ClipboardSender.OldMaxFiles), ct);
+        if (small is not null)
+        {
+            if (small.Count > 0) await FileSender.SendClipboardAsync(channel, small, big: true, ct);
+            return;
+        }
+        var (items, paths, problem) = await Task.Run(() => ClipboardOffers.Build(roots), ct);
+        if (problem.Length > 0)
+        {
+            SessionLog.Write($"controlado: cópia de arquivos não oferecida a {PeerName}: {problem}");
+            await channel.SendAsync(Msg.Notice, Encoding.UTF8.GetBytes($"Não deu para copiar de lá: {problem}."), ct);
+            return;
+        }
+        string id = ClipboardOffers.Add(ViewerKeyHash, Account, paths);
+        await channel.SendJsonAsync(Msg.ClipboardOffer, new ClipboardOfferMsg(id, items), ct);
+        SessionLog.Write($"controlado: cópia oferecida a {PeerName}: {items.Length} itens, {FileReceiver.Size(items.Sum(i => i.Size))}");
+    }
+
+    // Atende os pedaços pedidos das cópias oferecidas, um de cada vez: a resposta só sai quando a conexão aceita, e quem
+    // pede tem no máximo uns poucos MB pedidos, então a tela continua passando junto.
+    private async Task ServeOfferReadsAsync(CancellationToken ct)
+    {
+        var buffer = new byte[5 + (1 << 20)];
+        FileStream? file = null;
+        string open = "";
+        try
+        {
+            await foreach (var request in _offerReads.Reader.ReadAllAsync(ct))
+            {
+                int id = BitConverter.ToInt32(request, 0), index = BitConverter.ToInt32(request, 4), count = Math.Clamp(BitConverter.ToInt32(request, 16), 0, 1 << 20);
+                long offset = BitConverter.ToInt64(request, 8);
+                string offer = Encoding.UTF8.GetString(request, 20, request.Length - 20);
+                BitConverter.TryWriteBytes(buffer.AsSpan(0), id);
+                int length;
+                try
+                {
+                    string path = ClipboardOffers.Find(offer, ViewerKeyHash, Account, index)
+                                  ?? throw new IOException("a cópia não está mais oferecida lá (o Ponte de lá foi reaberto?); copie de novo");
+                    if (path != open)
+                    {
+                        file?.Dispose();
+                        file = null;
+                        open = "";
+                        file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 0, useAsync: true);
+                        open = path;
+                    }
+                    file!.Position = Math.Max(0, offset);
+                    int n = 0, r;
+                    while (n < count && (r = await file.ReadAsync(buffer.AsMemory(5 + n, count - n), ct)) > 0) n += r;
+                    buffer[4] = 1;
+                    length = 5 + n;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                {
+                    file?.Dispose();
+                    file = null;
+                    open = "";
+                    buffer[4] = 0;
+                    length = 5 + Encoding.UTF8.GetBytes(ex.Message.Length > 300 ? ex.Message[..300] : ex.Message, buffer.AsSpan(5));
+                }
+                await channel.SendAsync(Msg.OfferData, buffer.AsMemory(0, length), ct);
+            }
+        }
+        finally { file?.Dispose(); }
     }
 
     public async Task SendFileAsync(string path, IProgress<int>? progress)
@@ -187,6 +270,7 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
         var pointer = Task.Run(() => PointerLoopAsync(ct), CancellationToken.None);
         var sound = Task.Run(() => SoundLoopAsync(ct), CancellationToken.None);
         var idle = Task.Run(() => IdleLoopAsync(ct), CancellationToken.None);
+        var offers = Task.Run(() => ServeOfferReadsAsync(ct), CancellationToken.None);
         var textFocus = TextFocusLoopAsync(ct);
         try
         {
@@ -223,7 +307,7 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
             // A consulta ao campo de texto depende de outros programas e pode demorar com um deles travado: o fim da
             // sessão não espera por ela além de um instante (senão este computador ficava "com sessão em andamento").
             var textFocusOrTimeout = Task.WhenAny(textFocus, Task.Delay(TimeSpan.FromSeconds(2), CancellationToken.None));
-            foreach (var task in new[] { capture, sound, pointer, idle, textFocusOrTimeout })
+            foreach (var task in new[] { capture, sound, pointer, idle, offers, textFocusOrTimeout })
             {
                 try { await task; }
                 catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
@@ -624,6 +708,11 @@ internal sealed class HostSession(Channel channel, HelloMsg hello, string remote
                     Touch();
                     if (files.Handle(m.Type, p) is { } path) FileReceived?.Invoke(path);
                     break;
+                case Msg.OfferRead when p.Length is >= 21 and <= 200:
+                    // Quem acessa está colando uma cópia oferecida: é uso, e a colagem de 300 GB não encerra a sessão.
+                    Touch();
+                    _offerReads.Writer.TryWrite(p);
+                    break;
                 case Msg.ClipboardFilesRefused when p.Length <= 2048:
                     // Lá não deu para receber a cópia (falta espaço): ela para aqui.
                     channel.StopOutgoingCopy();
@@ -1023,7 +1112,7 @@ internal sealed class HostService(AppConfig config, bool standalone = false) : I
 
             var screens = Screen.AllScreens.Select((s, i) => new ScreenInfo(i, s.Bounds.Width, s.Bounds.Height, s.Primary, s.Bounds.X, s.Bounds.Y)).ToArray();
             int caps = Caps.Cursor | Caps.Video | Caps.Management | Caps.AllScreens | Caps.SecureAttention | Caps.TextFocus | (config.ShareSound && !WindowsHost.Agent ? Caps.Audio : 0)
-                       | (WindowsHost.Agent ? 0 : Caps.ClipboardPlus | Caps.BigClipboard);
+                       | (WindowsHost.Agent ? 0 : Caps.ClipboardPlus | Caps.BigClipboard | Caps.ClipboardOffer);
             await channel.SendJsonAsync(Msg.AuthResult, new AuthResultMsg(ok, reason, Environment.MachineName, screens, paired, Updater.Current.ToString(), caps), _cts.Token);
             if (session is null) return;
 

@@ -33,6 +33,8 @@ internal sealed class FileReceiver(string directory) : IDisposable
     public event Action<string[]>? ClipboardFilesReady;
     /// <summary>Como vai a cópia de arquivos que está chegando (1.21.0), para a barra de status: andamento, pronta, interrompida, recusada.</summary>
     public event Action<string>? ClipboardStatus;
+    /// <summary>Andamento numérico da mesma cópia, para a barra de progresso: recebidos e total (0 e 0 quando ela acaba, de um jeito ou de outro).</summary>
+    public event Action<long, long>? ClipboardProgress;
     /// <summary>A cópia que está chegando foi recusada aqui (falta espaço, erro ao gravar): o motivo, para avisar quem manda.</summary>
     public event Action<string>? ClipboardRefused;
     /// <summary>Falso quando quem usa desligou a área de transferência compartilhada: as cópias de arquivos são recusadas logo.</summary>
@@ -170,6 +172,7 @@ internal sealed class FileReceiver(string directory) : IDisposable
         if (Stopwatch.GetElapsedTime(_lastReport, now).TotalMilliseconds < 500) return;
         _lastReport = now;
         _reported = true;
+        ClipboardProgress?.Invoke(_batchReceived, _batchBytes);
         ClipboardStatus?.Invoke(_batchBytes > 0
             ? $"Recebendo a cópia de lá: {Size(_batchReceived)} de {Size(_batchBytes)} ({Math.Min(100, _batchReceived * 100 / _batchBytes)} %). O Ctrl+V fica pronto quando terminar."
             : $"Recebendo a cópia de lá: {Size(_batchReceived)} até agora, faltam {_batchLeft} arquivos. O Ctrl+V fica pronto quando terminar.");
@@ -200,6 +203,7 @@ internal sealed class FileReceiver(string directory) : IDisposable
         _batchLeft = 0;
         _batchTop.Clear();
         _batchTopSet.Clear();
+        if (_reported) ClipboardProgress?.Invoke(0, 0);
         _batchBytes = _batchReceived = 0;
         _discarding = _reported = false;
     }
@@ -215,6 +219,8 @@ internal sealed class FileReceiver(string directory) : IDisposable
             _batchDir = "";
         }
         _discarding = true;
+        if (_reported) ClipboardProgress?.Invoke(0, 0);
+        _reported = false;
         if (!quiet) ClipboardStatus?.Invoke($"Não deu para receber a cópia de lá: {reason}.");
         ClipboardRefused?.Invoke(reason);
     }
@@ -287,7 +293,7 @@ internal sealed class FileReceiver(string directory) : IDisposable
         : bytes >= 1L << 20 ? $"{bytes >> 20} MB" : $"{(bytes + 1023) >> 10} KB";
 
     // O nome vem do outro computador: fica só o último componente, sem caracteres ou nomes reservados.
-    private static string SafeName(string name)
+    internal static string SafeName(string name)
     {
         string n = name.Replace('\\', '/').Split('/').Last();
         foreach (char c in Path.GetInvalidFileNameChars()) n = n.Replace(c, '_');
@@ -317,7 +323,8 @@ internal sealed class FileReceiver(string directory) : IDisposable
 }
 
 /// <summary>O que foi copiado num dos lados: texto, imagem (PNG) ou arquivos e pastas (caminhos neste computador).</summary>
-internal sealed record ClipboardContent(string? Text = null, byte[]? Png = null, string[]? Files = null);
+/// <summary>Virtual (1.22.0) é uma cópia grande de lá, oferecida: vai para a área de transferência sem estar no disco.</summary>
+internal sealed record ClipboardContent(string? Text = null, byte[]? Png = null, string[]? Files = null, VirtualFiles? Virtual = null);
 
 internal static class ClipboardSender
 {
@@ -345,10 +352,11 @@ internal static class ClipboardSender
     /// Os arquivos de uma cópia do Explorer, com o caminho a partir do que foi copiado e o tamanho; null se passar dos
     /// limites (os da 1.21.0 em diante com <paramref name="big"/>, os anteriores sem).
     /// </summary>
-    public static List<(string Path, string Relative, long Size)>? Expand(string[] roots, bool big = true)
+    public static List<(string Path, string Relative, long Size)>? Expand(string[] roots, bool big = true) =>
+        Expand(roots, big ? FileReceiver.MaxSize : OldMaxBytes, big ? FileReceiver.MaxClipboardFiles : OldMaxFiles);
+
+    public static List<(string Path, string Relative, long Size)>? Expand(string[] roots, long maxBytes, int maxFiles)
     {
-        long maxBytes = big ? FileReceiver.MaxSize : OldMaxBytes;
-        int maxFiles = big ? FileReceiver.MaxClipboardFiles : OldMaxFiles;
         var files = new List<(string, string, long)>();
         long total = 0;
         foreach (string root in roots)

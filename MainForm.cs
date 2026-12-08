@@ -909,7 +909,7 @@ internal sealed class MainForm : Form
         }
         catch (ExternalException) { return; }
 
-        if (content.Files is { } copied)
+        if (content.Files is { } copied && viewers.Count > 0)
         {
             // Os arquivos vão já na cópia, para o Ctrl+V de lá ser na hora; fora dos limites, só pelo "Enviar arquivo".
             _ = Task.Run(() => ClipboardSender.Expand(copied)).ContinueWith(t =>
@@ -925,6 +925,13 @@ internal sealed class MainForm : Form
     {
         try
         {
+            if (content.Virtual is { } offered)
+            {
+                // Cópia grande de lá (1.22.0): vai para a área de transferência sem estar no disco, e vem no Ctrl+V.
+                VirtualClipboard.Put(offered);
+                _status.Text = $"Copiado lá: {offered.Description} ({FileReceiver.Size(offered.TotalBytes)}). Cole com Ctrl+V numa pasta.";
+                return;
+            }
             if (content.Files is { Length: > 0 } files)
             {
                 var list = new System.Collections.Specialized.StringCollection();
@@ -1003,6 +1010,8 @@ internal sealed class MainForm : Form
         _indicator?.Finish();
         if (!_restarting && !_systemShutdown) _host.Current?.Stop();
         _host.Dispose();
+        // Uma cópia oferecida que ficou na área de transferência não tem mais de onde vir.
+        VirtualClipboard.Release(null, wait: true);
         base.OnFormClosed(e);
     }
 }

@@ -3,18 +3,19 @@ using System.Security.Cryptography;
 
 namespace Ponte;
 
-// 1.21.0: cópia de pasta grande de lá (controlado) para cá (visualizador). Passa do limite antigo de 1 GB, mostra o
-// andamento, para quando outra coisa é copiada lá, e é recusada sem derrubar a sessão quando falta espaço aqui.
+// 1.21.0: cópia de pasta que vai já na cópia, de lá (controlado) para cá (visualizador). Mostra o andamento, para quando
+// outra coisa é copiada lá, e é recusada sem derrubar a sessão quando falta espaço aqui. Desde a 1.22.0 isso vale até
+// 1 GB; acima, a cópia fica oferecida (SelfTestPaste.cs).
 internal static partial class SelfTest
 {
     private static async Task CheckBigCopyAsync(HostService host, ViewerSession session, string dir, Checker check)
     {
         var there = host.Current!;
-        // 1,1 GB: 1 MB sorteado no começo e o resto vazio. O NTFS não grava os zeros, então criar é na hora.
+        // 900 MB: 1 MB sorteado no começo e o resto vazio. O NTFS não grava os zeros, então criar é na hora.
         string folder = Path.Combine(dir, "pasta grande");
         Directory.CreateDirectory(Path.Combine(folder, "sub"));
         string bigFile = Path.Combine(folder, "sub", "grande-autoteste.bin");
-        const long size = (1L << 30) + (100L << 20);
+        const long size = 900L << 20;
         await using (var f = new FileStream(bigFile, FileMode.Create, FileAccess.Write))
         {
             f.Write(RandomNumberGenerator.GetBytes(1 << 20));
@@ -23,9 +24,6 @@ internal static partial class SelfTest
         File.WriteAllText(Path.Combine(folder, "leia.txt"), "pasta grande");
         string copies = Path.Combine(Path.GetTempPath(), "Ponte", "Copiado");
         int Leftovers() => Directory.Exists(copies) ? Directory.EnumerateFiles(copies, "grande-autoteste.bin", SearchOption.AllDirectories).Count() : 0;
-
-        check("pasta de 1,1 GB passa do limite antigo e cabe no novo",
-            ClipboardSender.Expand([folder], big: false) is null && ClipboardSender.Expand([folder]) is { Count: 2 });
 
         var statuses = new List<string>();
         var progressed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -68,7 +66,7 @@ internal static partial class SelfTest
             string copy = Path.Combine(top, "sub", "grande-autoteste.bin");
             bool same = list?.Length == 1 && File.Exists(copy) && new FileInfo(copy).Length == size && Hash(copy).SequenceEqual(Hash(bigFile))
                         && File.ReadAllText(Path.Combine(top, "leia.txt")) == "pasta grande";
-            check("pasta de 1,1 GB copiada lá chega inteira aqui", same,
+            check("pasta de 900 MB copiada lá chega inteira aqui, já na cópia", same,
                 list is null ? "não chegou" : $"{watch.Elapsed.TotalSeconds:0.0} s, {size / watch.Elapsed.TotalSeconds / (1 << 20):0} MB/s");
             string[] seen;
             lock (statuses) seen = [.. statuses];

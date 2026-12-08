@@ -24,6 +24,14 @@ internal enum Msg : byte
     /// <summary>1.21.0, de quem recebe os arquivos copiados: não dá para receber a cópia (falta espaço, por exemplo); o texto
     /// é o motivo. Quem manda para, e manda <see cref="ClipboardFilesStop"/>. Só para quem declarou <see cref="Caps.BigClipboard"/>.</summary>
     ClipboardFilesRefused = 34,
+    /// <summary>1.22.0, do controlado: uma cópia grande que fica oferecida (JSON <see cref="ClipboardOfferMsg"/>). Nada vem
+    /// até o Ctrl+V daqui; aí cada arquivo é pedido aos pedaços (<see cref="OfferRead"/>). Só para quem declarou <see cref="Caps.ClipboardOffer"/>.</summary>
+    ClipboardOffer = 35,
+    /// <summary>1.22.0, do visualizador: um pedaço de um arquivo oferecido. Pedido (int), item (int), posição (long),
+    /// tamanho (int) e o Id da oferta em UTF-8.</summary>
+    OfferRead = 36,
+    /// <summary>1.22.0, do controlado: a resposta de <see cref="OfferRead"/>. Pedido (int), 1 e os bytes; ou 0 e o motivo do erro em UTF-8.</summary>
+    OfferData = 37,
     FileStart = 40, FileChunk = 41, FileEnd = 42,
     Settings = 50, VideoStart = 51, VideoData = 52, VideoStatus = 53, VideoFeedback = 54,
     Notice = 60,
@@ -63,6 +71,9 @@ internal static class Caps
     /// <summary>1.21.0, os dois lados: cópias de arquivos até 10 GB e 100.000 arquivos, com o total no anúncio,
     /// <see cref="Msg.ClipboardFilesStop"/> e <see cref="Msg.ClipboardFilesRefused"/>. Sem este bit do outro lado, valem 1 GB e 5.000.</summary>
     public const int BigClipboard = 1024;
+    /// <summary>1.22.0, visualizador: aceita cópias grandes oferecidas (<see cref="Msg.ClipboardOffer"/>), que vêm no Ctrl+V.
+    /// Controlado: oferece e atende os pedidos.</summary>
+    public const int ClipboardOffer = 2048;
 }
 
 /// <summary>Teclas que um celular controlado entende como os botões dele (1.14.0).</summary>
@@ -104,6 +115,10 @@ internal sealed record SettingsMsg(int Screen, int Quality, bool Audio = false, 
 internal sealed record FileStartMsg(string Name, long Size);
 /// <summary>Quantos arquivos copiados vêm a seguir (1.19.0); Bytes (1.21.0) é o total deles, para quem recebe conferir o espaço e mostrar o andamento.</summary>
 internal sealed record ClipboardFilesMsg(int Count, long Bytes = 0);
+/// <summary>Um item de uma cópia oferecida (1.22.0): caminho a partir do que foi copiado, tamanho, se é pasta, e a data (FILETIME UTC).</summary>
+internal sealed record OfferItem(string Path, long Size, bool Dir = false, long Time = 0);
+/// <summary>Uma cópia grande oferecida (1.22.0): o Id para os pedidos e os itens, cada pasta antes do que há dentro dela.</summary>
+internal sealed record ClipboardOfferMsg(string Id, OfferItem[] Items);
 
 /// <summary>
 /// Mensagens sobre o fluxo cifrado: 1 byte de tipo, 4 de tamanho e o conteúdo.

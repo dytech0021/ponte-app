@@ -468,6 +468,15 @@ internal sealed class ViewerForm : Form
     private readonly RemoteView _view;
     private readonly ToolStripStatusLabel _status = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly ToolStripStatusLabel _stats = new() { TextAlign = ContentAlignment.MiddleRight };
+    // 1.22.0: a barra de progresso das cópias de lá, e o estado do que já foi mostrado delas.
+    private readonly ToolStripProgressBar _copyBar = new() { Visible = false, Size = new Size(180, 16), Maximum = 1000 };
+    private VirtualFiles? _pasteShown;
+    private int _pasteRound = -1;
+    private string? _errorShown;
+    private bool _doneShown, _stalledShown, _statusRed, _settingStatus;
+    private Color _statusColor;
+    private long _lastDone, _lastDoneAt;
+    private double _speed;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
     // Na tela cheia as barras somem; a de comandos volta quando o mouse encosta no alto da tela.
     private readonly System.Windows.Forms.Timer _reveal = new() { Interval = 150 };
@@ -701,7 +710,16 @@ internal sealed class ViewerForm : Form
         }
 
         var statusBar = _statusBar = new StatusStrip { SizingGrip = false, ShowItemToolTips = true };
-        statusBar.Items.AddRange(new ToolStripItem[] { _status, _stats });
+        statusBar.Items.AddRange(new ToolStripItem[] { _status, _copyBar, _stats });
+        // Um aviso em vermelho (erro de cópia) volta à cor normal quando outro texto entra no lugar.
+        _status.TextChanged += (_, _) =>
+        {
+            if (_statusRed && !_settingStatus)
+            {
+                _status.ForeColor = _statusColor;
+                _statusRed = false;
+            }
+        };
         _status.Text = $"Conectado a {session.HostName}{(session.HostVersion.Length > 0 ? $" (Ponte {session.HostVersion} lá)" : "")}";
         RefreshStatsText();
 
@@ -715,8 +733,8 @@ internal sealed class ViewerForm : Form
         session.ConnectionStatusChanged += text => Post(() => { _status.Text = text; _player.Silence(); });
         session.Reconnected += () => Post(() => { _automaticQuality.Reset(); _view.RequestRepaint(); Apply(); });
         session.FileReceived += path => Post(() => _status.Text = $"Arquivo recebido: {path}");
-        session.Notice += text => Post(() => _status.Text = text);
-        session.CopyStatus += text => Post(() => _status.Text = text);
+        session.Notice += text => Post(() => ShowStatus(text));
+        session.CopyStatus += text => Post(() => ShowStatus(text));
         // Com a área de transferência compartilhada desligada, uma cópia de arquivos de lá (até 10 GB) nem vem.
         _clipboard.CheckedChanged += (_, _) => session.AcceptsCopies = _clipboard.Checked;
         session.PointerChanged += payload => Post(() => _view.SetPointer(payload));
@@ -724,7 +742,7 @@ internal sealed class ViewerForm : Form
         {
             if (_playing) _player.Play(samples, rate, channels);
         };
-        _timer.Tick += (_, _) => UpdateStats();
+        _timer.Tick += (_, _) => { UpdateStats(); UpdateCopy(); };
         _timer.Start();
         _reveal.Tick += (_, _) => RevealBar();
         Shown += (_, _) =>
@@ -1115,6 +1133,108 @@ internal sealed class ViewerForm : Form
         if (!_session.HostHasVideo) video = VideoUpdateRequired;
         _stats.Text = $"{_performanceText}   ·   {video}";
         _stats.ToolTipText = $"{_performanceText}\n{video}";
+    }
+
+    // Erros de cópia aparecem em vermelho e numa janela de aviso: na barra de status, sozinhos, passariam despercebidos.
+    private void ShowStatus(string text)
+    {
+        bool error = text.StartsWith("Não deu") || text.StartsWith("O computador de lá não recebeu") || text.Contains("conexão caiu");
+        if (!error)
+        {
+            _status.Text = text;
+            return;
+        }
+        _settingStatus = true;
+        if (!_statusRed) _statusColor = _status.ForeColor;
+        _statusRed = true;
+        _status.ForeColor = Color.IndianRed;
+        _status.Text = text;
+        _settingStatus = false;
+        BeginInvoke(() => MessageBox.Show(this, text, "Ponte: erro na cópia", MessageBoxButtons.OK, MessageBoxIcon.Warning));
+    }
+
+    // 1.22.0: andamento e erros das cópias de lá, a cada segundo: a colagem de uma cópia oferecida (até 300 GB) e a que vem
+    // já na cópia (até 1 GB). Cada aviso de fim, de parada ou de erro aparece uma vez.
+    private void UpdateCopy()
+    {
+        if (_session.Paste is { Started: true } paste && ShowPaste(paste)) return;
+        var (got, all) = _session.Incoming;
+        if (all > 0) ShowBar(got, all);
+        else if (_copyBar.Visible) _copyBar.Visible = false;
+    }
+
+    // Verdadeiro enquanto a colagem está andando (a barra é dela); os avisos de fim, parada e erro aparecem uma vez.
+    private bool ShowPaste(VirtualFiles paste)
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (paste != _pasteShown || paste.Round != _pasteRound)
+        {
+            _pasteShown = paste;
+            _pasteRound = paste.Round;
+            _errorShown = null;
+            _doneShown = _stalledShown = false;
+            _lastDone = paste.Delivered;
+            _lastDoneAt = now;
+            _speed = 0;
+        }
+        long done = paste.Delivered, total = Math.Max(1, paste.TotalBytes);
+        int percent = (int)Math.Min(100, done * 100 / total);
+        if (paste.Error is { } error)
+        {
+            if (error != _errorShown)
+            {
+                _errorShown = error;
+                _copyBar.Visible = false;
+                ShowStatus($"Não deu para trazer a cópia de lá ({paste.Description}), parou em {percent} %: {error}.");
+            }
+            return false;
+        }
+        _errorShown = null;
+        if (done >= paste.TotalBytes)
+        {
+            if (!_doneShown)
+            {
+                _doneShown = true;
+                _copyBar.Visible = false;
+                ShowStatus($"A cópia de lá chegou inteira: {paste.Description}, {FileReceiver.Size(paste.TotalBytes)}.");
+            }
+            return false;
+        }
+        _doneShown = false;
+        double idle = paste.SecondsSinceRead;
+        if (idle > 60)
+        {
+            if (!_stalledShown)
+            {
+                _stalledShown = true;
+                _copyBar.Visible = false;
+                ShowStatus($"A colagem da cópia de lá parou em {percent} %: foi cancelada no Windows, ou a conexão não voltou.");
+            }
+            return false;
+        }
+        _stalledShown = false;
+        double seconds = Stopwatch.GetElapsedTime(_lastDoneAt, now).TotalSeconds;
+        if (seconds >= 1)
+        {
+            double rate = (done - _lastDone) / seconds;
+            _speed = _speed == 0 ? rate : 0.7 * _speed + 0.3 * rate;
+            _lastDone = done;
+            _lastDoneAt = now;
+        }
+        ShowBar(done, total);
+        string speed = _speed >= 1024 ? $", {FileReceiver.Size((long)_speed)}/s" : "";
+        string left = _speed >= 1024 ? $", faltam {HostSession.Span((int)Math.Min(int.MaxValue, Math.Max(1, (total - done) / _speed)))}" : "";
+        _status.Text = idle > 10
+            ? $"Colando a cópia de lá: {percent} %. Esperando o computador de lá há {(int)idle} s..."
+            : $"Colando a cópia de lá: {FileReceiver.Size(done)} de {FileReceiver.Size(total)} ({percent} %){speed}{left}.";
+        return true;
+    }
+
+    private void ShowBar(long done, long total)
+    {
+        _copyBar.Value = (int)Math.Clamp(done * 1000 / Math.Max(1, total), 0, 1000);
+        _copyBar.ToolTipText = $"{FileReceiver.Size(done)} de {FileReceiver.Size(total)}";
+        _copyBar.Visible = true;
     }
 
     private void UpdateStats()

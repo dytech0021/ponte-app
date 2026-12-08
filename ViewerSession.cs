@@ -60,6 +60,12 @@ internal sealed class ViewerSession : IAsyncDisposable
     public bool HostHasClipboardPlus { get; }
     /// <summary>O computador de lá troca cópias de arquivos até 10 GB e sabe interromper e recusar uma (1.21.0 em diante).</summary>
     public bool HostHasBigClipboard { get; }
+    /// <summary>O computador de lá oferece cópias grandes, que vêm no Ctrl+V daqui (1.22.0 em diante).</summary>
+    public bool HostHasClipboardOffer { get; }
+    /// <summary>A última cópia grande oferecida de lá (1.22.0): o andamento e o erro da colagem dela.</summary>
+    public VirtualFiles? Paste { get; private set; }
+    /// <summary>Andamento de uma cópia que vem já (até 1 GB): recebidos e total; 0 e 0 quando não há nenhuma.</summary>
+    public (long Done, long Total) Incoming { get; private set; }
     /// <summary>Falso quando a área de transferência compartilhada foi desligada na janela: cópias de arquivos de lá são recusadas.</summary>
     public bool AcceptsCopies { get; set; } = true;
 
@@ -107,6 +113,7 @@ internal sealed class ViewerSession : IAsyncDisposable
         HostIsPhone = (result.Caps & Caps.Phone) != 0;
         HostHasClipboardPlus = (result.Caps & Caps.ClipboardPlus) != 0;
         HostHasBigClipboard = (result.Caps & Caps.BigClipboard) != 0;
+        HostHasClipboardOffer = (result.Caps & Caps.ClipboardOffer) != 0;
         HostHasAllScreens = (result.Caps & Caps.AllScreens) != 0;
         HostHasSecureAttention = (result.Caps & Caps.SecureAttention) != 0;
         HostName = result.HostName ?? "";
@@ -140,7 +147,7 @@ internal sealed class ViewerSession : IAsyncDisposable
             handshake.CancelAfter(TimeSpan.FromSeconds(20));
             string ownKey = Convert.ToBase64String(config.Certificate.PublicKey.ExportSubjectPublicKeyInfo());
             await channel.SendJsonAsync(Msg.Hello, new HelloMsg(Environment.MachineName, Environment.UserName, Updater.Current.ToString(), ownKey,
-                Caps.Files | Caps.Cursor | Caps.Audio | Caps.Video | Caps.ClipboardPlus | Caps.BigClipboard, Resume: retrying, Ticket: config.Ticket), handshake.Token);
+                Caps.Files | Caps.Cursor | Caps.Audio | Caps.Video | Caps.ClipboardPlus | Caps.BigClipboard | Caps.ClipboardOffer, Resume: retrying, Ticket: config.Ticket), handshake.Token);
             var challenge = await channel.ExpectAsync<ChallengeMsg>(Msg.Challenge, handshake.Token);
             // O outro lado também precisa estar numa conta liberada. Sem bilhete, ele é anterior à 1.17.0 (e responder
             // sem senha abriria um pedido de aceite lá) ou ninguém entrou na conta nele: para aqui mesmo.
@@ -232,6 +239,8 @@ internal sealed class ViewerSession : IAsyncDisposable
                         _channel = next._channel; Screens = next.Screens;
                         _lastReceived = System.Diagnostics.Stopwatch.GetTimestamp();
                         _reconnecting = false; _restartPending = false;
+                        // Uma colagem de cópia oferecida continua de onde estava: os pedaços sem resposta são pedidos de novo.
+                        foreach (var (id, request) in _offerReads) _ = Quiet(SendOfferReadAsync(id, request));
                         if (_lastSettings is { } settings) await _channel.SendJsonAsync(Msg.Settings, settings, _stop.Token);
                         ConnectionStatusChanged?.Invoke("Reconectado a " + HostName);
                         SessionLog.Write("acessando: sessão retomada após interrupção com " + HostName);
@@ -244,7 +253,15 @@ internal sealed class ViewerSession : IAsyncDisposable
             }
         }
         catch (OperationCanceledException) { }
-        finally { _reconnecting = false; if (Interlocked.Exchange(ref _closedRaised, 1) == 0) Closed?.Invoke(_stop.IsCancellationRequested ? "" : _lastReason); }
+        finally
+        {
+            _reconnecting = false;
+            _ended = true;
+            foreach (var request in _offerReads.Values) request.Done.TrySetException(new IOException("a sessão com o computador de lá terminou"));
+            _offerReads.Clear();
+            VirtualClipboard.Release(this);
+            if (Interlocked.Exchange(ref _closedRaised, 1) == 0) Closed?.Invoke(_stop.IsCancellationRequested ? "" : _lastReason);
+        }
     }
 
     private async Task ReadOnceAsync()
@@ -259,6 +276,7 @@ internal sealed class ViewerSession : IAsyncDisposable
             using var files = new FileReceiver(_receiveDir);
             files.ClipboardFilesReady += list => ClipboardReceived?.Invoke(new(Files: list));
             files.ClipboardStatus += text => CopyStatus?.Invoke(text);
+            files.ClipboardProgress += (done, total) => Incoming = (done, total);
             files.ClipboardRefused += reason =>
             {
                 if (HostHasBigClipboard) _ = Quiet(_channel.SendAsync(Msg.ClipboardFilesRefused, Encoding.UTF8.GetBytes(reason), _stop.Token));
@@ -303,6 +321,16 @@ internal sealed class ViewerSession : IAsyncDisposable
                         break;
                     case Msg.ClipboardFiles or Msg.ClipboardFilesStop or Msg.FileStart or Msg.FileChunk or Msg.FileEnd:
                         if (files.Handle(m.Type, m.Payload) is { } path) FileReceived?.Invoke(path);
+                        break;
+                    case Msg.ClipboardOffer when HostHasClipboardOffer:
+                        OnOffer(Channel.FromJson<ClipboardOfferMsg>(m.Payload));
+                        break;
+                    case Msg.OfferData when m.Payload.Length >= 5:
+                        if (_offerReads.TryRemove(BitConverter.ToInt32(m.Payload, 0), out var asked))
+                        {
+                            if (m.Payload[4] == 1) asked.Done.TrySetResult(m.Payload[5..]);
+                            else asked.Done.TrySetException(new IOException(new string(Encoding.UTF8.GetString(m.Payload, 5, m.Payload.Length - 5).Where(c => !char.IsControl(c)).ToArray())));
+                        }
                         break;
                     case Msg.ClipboardFilesRefused when m.Payload.Length <= 2048:
                         // Lá não deu para receber a cópia daqui (falta espaço, por exemplo): ela para, e quem está aqui fica sabendo.
@@ -525,6 +553,38 @@ internal sealed class ViewerSession : IAsyncDisposable
             return false;
         }
     }
+
+    // 1.22.0: os pedaços pedidos das cópias oferecidas, guardados até a resposta para serem pedidos de novo se a conexão cair e voltar.
+    private sealed record OfferRequest(string Offer, int Index, long Offset, int Count, TaskCompletionSource<byte[]> Done);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, OfferRequest> _offerReads = new();
+    private int _offerRead;
+    private volatile bool _ended;
+
+    private void OnOffer(ClipboardOfferMsg offer)
+    {
+        if (!AcceptsCopies || ClipboardOffers.Clean(offer.Items) is not { } items) return;
+        string id = offer.Id;
+        var files = new VirtualFiles(items, (index, offset, count) => ReadOfferAsync(id, index, offset, count)) { Owner = this };
+        Paste = files;
+        ClipboardReceived?.Invoke(new(Virtual: files));
+        CopyStatus?.Invoke($"Copiado lá: {files.Description} ({FileReceiver.Size(files.TotalBytes)}). Cole com Ctrl+V numa pasta daqui: a cópia vem de lá enquanto o Windows cola.");
+    }
+
+    private Task<byte[]> ReadOfferAsync(string offer, int index, long offset, int count)
+    {
+        if (_ended) return Task.FromException<byte[]>(new IOException("a sessão com o computador de lá terminou"));
+        var request = new OfferRequest(offer, index, offset, count, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        int id = Interlocked.Increment(ref _offerRead);
+        _offerReads[id] = request;
+        if (!_reconnecting) _ = Quiet(SendOfferReadAsync(id, request));
+        return request.Done.Task;
+    }
+
+    /// <summary>Só para o autoteste: derruba a conexão como uma queda de rede, para conferir a volta sozinha.</summary>
+    internal Task DropConnectionForTestAsync() => _channel.DisposeAsync().AsTask();
+
+    private Task SendOfferReadAsync(int id, OfferRequest r) =>
+        _channel.SendAsync(Msg.OfferRead, ClipboardOffers.Request(id, r.Index, r.Offset, r.Count, r.Offer), _stop.Token);
 
     public Task SendClipboardAsync(ClipboardContent content) => Quiet(ClipboardSender.SendAsync(_channel, content, HostHasClipboardPlus, HostHasBigClipboard, _stop.Token));
 

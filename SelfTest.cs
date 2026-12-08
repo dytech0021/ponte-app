@@ -24,7 +24,7 @@ internal static partial class SelfTest
         return port;
     }
 
-    public static async Task<int> RunAsync(string dir, string? relay, bool onlyVideo = false, bool onlyAccount = false, bool onlyFrame = false)
+    public static async Task<int> RunAsync(string dir, string? relay, bool onlyVideo = false, bool onlyAccount = false, bool onlyFrame = false, bool onlyPaste = false)
     {
         Directory.CreateDirectory(dir);
         SessionLog.Folder = dir;
@@ -46,6 +46,8 @@ internal static partial class SelfTest
         {
             // --so-quadro: só a codificação e a decodificação do quadro, sem rede, sem mouse e sem som (segundos).
             if (onlyFrame) { CheckFrameBands(Check); CheckSwitchKeys(Check); CheckZoom(Check); }
+            // --so-colar: só a colagem pelo Windows de uma cópia oferecida, sem rede (segundos).
+            else if (onlyPaste) await CheckPasteAsync(dir, Check);
             else if (onlyAccount) await CheckAccountAsync(dir, Check);
             else await RunChecksAsync(dir, relay, Check, onlyVideo);
         }
@@ -495,6 +497,9 @@ internal static partial class SelfTest
 
         // 6c. Cópia de pasta grande (1.21.0): mais de 1 GB, andamento, interrupção e falta de espaço.
         await CheckBigCopyAsync(host, session, dir, check);
+        // 6d. Cópia oferecida (1.22.0): acima de 1 GB, só vem no Ctrl+V daqui, pelo Windows, mesmo com a conexão caindo.
+        await CheckPasteAsync(dir, check);
+        await CheckOfferAsync(host, session, dir, check);
 
         // 7. Encerramento
         await session.DisposeAsync();
